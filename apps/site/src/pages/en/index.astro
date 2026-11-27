@@ -6,34 +6,32 @@ import Hero from "@/components/hero.astro";
 import Logos from "@/components/logos.astro";
 import MarqueeShowcase from "@/components/marquee-showcase.astro";
 import Layout from "@/layouts/Layout.astro";
+import { siteCopy } from "@/i18n";
 
 const siteUrl = new URL(Astro.url.pathname, Astro.site).toString();
+const description = siteCopy["en-US"].layout.defaultDescription;
 
 const homeJsonLd = [
   {
     "@context": "https://schema.org",
     "@type": "WebSite",
     name: "EdgeEver",
-    alternateName: "EdgeEver Evernote Alternative",
     url: siteUrl,
     inLanguage: "en-US",
-    description:
-      "EdgeEver is a free, open-source, self-hosted Evernote alternative with a familiar three-pane notes workspace, open data, and AI agent support.",
-    keywords: ["Evernote alternative", "open-source notes app", "self-hosted notes app"],
+    description,
+    keywords: ["Evernote alternative", "open-source notes app", "self-hosted notes app", "AI notes app"],
   },
   {
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     name: "EdgeEver",
-    alternateName: "EdgeEver Evernote Alternative",
     url: siteUrl,
     codeRepository: "https://github.com/tianma-if/edgeever",
     applicationCategory: "ProductivityApplication",
-    operatingSystem: "Web",
+    operatingSystem: "macOS, Windows, Linux, iOS, Android, Web, Chrome, Edge, Firefox",
     isAccessibleForFree: true,
-    description:
-      "EdgeEver is a free, open-source, self-hosted Evernote alternative with a classic three-pane workflow, REST API, OpenAPI schema, and MCP endpoint.",
-    keywords: ["Evernote alternative", "open-source notes app", "self-hosted notes app"],
+    description,
+    keywords: ["Evernote alternative", "open-source notes app", "self-hosted notes app", "AI notes app"],
   },
 ];
 ---

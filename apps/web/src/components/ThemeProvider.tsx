@@ -1,24 +1,24 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { DIAGRAM_CANVAS_LIGHT } from "@edgeever/shared/diagram-canvas";
+import {
+  DEFAULT_CUSTOM_DARK_COLORS,
+  DEFAULT_CUSTOM_EDITOR_THEME,
+  DEFAULT_CUSTOM_LIGHT_COLORS,
+  normalizeThemeColors,
+  type CustomEditorTheme,
+} from "@/lib/custom-editor-theme";
+
+export {
+  DEFAULT_CUSTOM_DARK_COLORS,
+  DEFAULT_CUSTOM_EDITOR_THEME,
+  DEFAULT_CUSTOM_LIGHT_COLORS,
+  localizeStoredCustomThemeName,
+} from "@/lib/custom-editor-theme";
+export type { CustomEditorTheme, ThemeColors } from "@/lib/custom-editor-theme";
 
 export type ThemePreference = "system" | "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
-export const MERMAID_THEME_NAMES = [
-  "zinc-light",
-  "zinc-dark",
-  "tokyo-night",
-  "tokyo-night-storm",
-  "tokyo-night-light",
-  "catppuccin-mocha",
-  "catppuccin-latte",
-  "nord",
-  "nord-light",
-  "dracula",
-  "github-light",
-  "github-dark",
-  "solarized-light",
-  "solarized-dark",
-  "one-dark",
-] as const;
+export const MERMAID_THEME_NAMES = ["zinc-light", "zinc-dark"] as const;
 export type MermaidThemeName = (typeof MERMAID_THEME_NAMES)[number];
 export const MERMAID_THEME_PREFERENCES = ["auto", ...MERMAID_THEME_NAMES] as const;
 export type MermaidThemePreference = (typeof MERMAID_THEME_PREFERENCES)[number];
@@ -34,21 +34,24 @@ export interface MermaidThemePalette {
 }
 
 export const MERMAID_THEME_PALETTES: Record<MermaidThemeName, MermaidThemePalette> = {
-  "zinc-light": { bg: "#FFFFFF", fg: "#27272A", line: "#a1a1aa", accent: "#52525b", muted: "#71717a" },
-  "zinc-dark": { bg: "#18181B", fg: "#FAFAFA", line: "#52525b", accent: "#a1a1aa", muted: "#a1a1aa" },
-  "tokyo-night": { bg: "#1a1b26", fg: "#a9b1d6", line: "#3d59a1", accent: "#7aa2f7", muted: "#7c85ac" },
-  "tokyo-night-storm": { bg: "#24283b", fg: "#a9b1d6", line: "#3d59a1", accent: "#7aa2f7", muted: "#8991b8" },
-  "tokyo-night-light": { bg: "#d5d6db", fg: "#343b58", line: "#34548a", accent: "#34548a", muted: "#545a71" },
-  "catppuccin-mocha": { bg: "#1e1e2e", fg: "#cdd6f4", line: "#585b70", accent: "#cba6f7", muted: "#9399b2" },
-  "catppuccin-latte": { bg: "#eff1f5", fg: "#4c4f69", line: "#9ca0b0", accent: "#8839ef", muted: "#666a80" },
-  nord: { bg: "#2e3440", fg: "#d8dee9", line: "#4c566a", accent: "#88c0d0", muted: "#97a0b4" },
-  "nord-light": { bg: "#eceff4", fg: "#2e3440", line: "#aab1c0", accent: "#5e81ac", muted: "#5f6a7e" },
-  dracula: { bg: "#282a36", fg: "#f8f8f2", line: "#6272a4", accent: "#bd93f9", muted: "#8894b8" },
-  "github-light": { bg: "#ffffff", fg: "#1f2328", line: "#d1d9e0", accent: "#0969da", muted: "#59636e" },
-  "github-dark": { bg: "#0d1117", fg: "#e6edf3", line: "#3d444d", accent: "#4493f8", muted: "#9198a1" },
-  "solarized-light": { bg: "#fdf6e3", fg: "#586e75", line: "#93a1a1", accent: "#268bd2", muted: "#5f747b" },
-  "solarized-dark": { bg: "#002b36", fg: "#839496", line: "#586e75", accent: "#268bd2", muted: "#93a1a1" },
-  "one-dark": { bg: "#282c34", fg: "#abb2bf", line: "#4b5263", accent: "#c678dd", muted: "#8f96a3" },
+  "zinc-light": {
+    bg: DIAGRAM_CANVAS_LIGHT,
+    fg: "#27272A",
+    line: "#52525b",
+    accent: "#52525b",
+    muted: "#3f3f46",
+    surface: "#ffffff",
+    border: "#d4d4d8",
+  },
+  "zinc-dark": {
+    bg: "#222325",
+    fg: "#e4e5e7",
+    line: "#85898f",
+    accent: "#c4c7cb",
+    muted: "#b9bdc1",
+    surface: "#2d2f32",
+    border: "#46494e",
+  },
 };
 
 export const MARKDOWN_THEME_NAMES = [
@@ -72,63 +75,37 @@ export const MARKDOWN_THEME_NAMES = [
 export type MarkdownThemeName = (typeof MARKDOWN_THEME_NAMES)[number];
 export const MARKDOWN_THEME_PREFERENCES = ["auto", ...MARKDOWN_THEME_NAMES] as const;
 export type MarkdownThemePreference = (typeof MARKDOWN_THEME_PREFERENCES)[number];
+export const MARKDOWN_LIGHT_THEME_NAMES = [
+  "github-light",
+  "solarized-light",
+  "xcode-light",
+  "duotone-light",
+] as const satisfies readonly MarkdownThemeName[];
+export const isMarkdownLightTheme = (theme: MarkdownThemeName): boolean =>
+  (MARKDOWN_LIGHT_THEME_NAMES as readonly MarkdownThemeName[]).includes(theme);
 
 export const EDITOR_THEME_NAMES = [
   "default",
   "minimal-emerald",
   "outline-emerald",
+  "letter",
+  "guide",
+  "blueprint",
+  "journal",
+  "stance",
+  "stub",
+  "brief",
+  "outline",
+  "zen",
+  "grove",
   "wechat-green",
   "modern-mint",
-  "marxico",
   "custom",
 ] as const;
 export type EditorThemeName = string;
 
-export interface ThemeColors {
-  background: string;
-  text: string;
-  muted: string;
-  heading: string;
-  accent: string;
-  soft: string;
-  border: string;
-}
-
-export interface CustomEditorTheme {
-  id: string;
-  name: string;
-  light: ThemeColors;
-  dark: ThemeColors;
-  customCss?: string;
-}
-
-export const DEFAULT_CUSTOM_LIGHT_COLORS: ThemeColors = {
-  background: "#fffdf7",
-  text: "#292524",
-  muted: "#57534e",
-  heading: "#1c1917",
-  accent: "#0f766e",
-  soft: "#f0fdfa",
-  border: "#99f6e4",
-};
-
-export const DEFAULT_CUSTOM_DARK_COLORS: ThemeColors = {
-  background: "#1c1917",
-  text: "#fafaf9",
-  muted: "#d6d3d1",
-  heading: "#fafaf9",
-  accent: "#2dd4bf",
-  soft: "#292524",
-  border: "#44403c",
-};
-
-export const DEFAULT_CUSTOM_EDITOR_THEME: CustomEditorTheme = {
-  id: "custom-default",
-  name: "My custom theme",
-  light: DEFAULT_CUSTOM_LIGHT_COLORS,
-  dark: DEFAULT_CUSTOM_DARK_COLORS,
-  customCss: "",
-};
+export const isNamedEditorTheme = (theme: string) =>
+  (EDITOR_THEME_NAMES as readonly string[]).includes(theme) && theme !== "custom";
 
 interface AppearanceThemeContextValue {
   preference: ThemePreference;
@@ -167,8 +144,8 @@ const MARKDOWN_THEME_STORAGE_KEY = "edgeever.markdown-theme";
 const EDITOR_THEME_STORAGE_KEY = "edgeever.editor-theme";
 const CUSTOM_EDITOR_THEME_STORAGE_KEY = "edgeever.custom-editor-theme";
 const CUSTOM_EDITOR_THEMES_STORAGE_KEY = "edgeever.custom-editor-themes";
-const LIGHT_THEME_COLOR = "#f8f9fa";
-const DARK_THEME_COLOR = "#101311";
+const LIGHT_THEME_COLOR = "#eef1f4";
+const DARK_THEME_COLOR = "#121315";
 const AppearanceThemeContext = createContext<AppearanceThemeContextValue | null>(null);
 const MermaidThemeContext = createContext<MermaidThemeContextValue | null>(null);
 const MarkdownThemeContext = createContext<MarkdownThemeContextValue | null>(null);
@@ -196,12 +173,31 @@ export const getStoredThemePreference = (): ThemePreference => {
   return stored === "light" || stored === "dark" || stored === "system" ? stored : "system";
 };
 
-export const getStoredMermaidTheme = (): MermaidThemePreference => {
-  const stored = readLocalStorageItem(MERMAID_THEME_STORAGE_KEY);
-  return MERMAID_THEME_PREFERENCES.includes(stored as MermaidThemePreference)
-    ? stored as MermaidThemePreference
+const LEGACY_MERMAID_THEMES: Record<string, MermaidThemeName> = {
+  "tokyo-night": "zinc-dark",
+  "tokyo-night-storm": "zinc-dark",
+  "tokyo-night-light": "zinc-light",
+  "catppuccin-mocha": "zinc-dark",
+  "catppuccin-latte": "zinc-light",
+  nord: "zinc-dark",
+  "nord-light": "zinc-light",
+  dracula: "zinc-dark",
+  "github-light": "zinc-light",
+  "github-dark": "zinc-dark",
+  "solarized-light": "zinc-light",
+  "solarized-dark": "zinc-dark",
+  "one-dark": "zinc-dark",
+};
+
+export const normalizeMermaidThemePreference = (value: string | null): MermaidThemePreference => {
+  if (value === "zinc-light" || value === "zinc-dark") return value;
+  return value && Object.hasOwn(LEGACY_MERMAID_THEMES, value)
+    ? LEGACY_MERMAID_THEMES[value]
     : "auto";
 };
+
+export const getStoredMermaidTheme = (): MermaidThemePreference =>
+  normalizeMermaidThemePreference(readLocalStorageItem(MERMAID_THEME_STORAGE_KEY));
 
 export const resolveMermaidTheme = (
   preference: MermaidThemePreference,
@@ -214,7 +210,7 @@ export const getStoredMarkdownTheme = (): MarkdownThemePreference => {
   const stored = readLocalStorageItem(MARKDOWN_THEME_STORAGE_KEY);
   return MARKDOWN_THEME_PREFERENCES.includes(stored as MarkdownThemePreference)
     ? (stored as MarkdownThemePreference)
-    : "tokyo-night";
+    : "auto";
 };
 
 export const resolveMarkdownTheme = (
@@ -226,20 +222,17 @@ export const resolveMarkdownTheme = (
     : preference;
 
 export const getStoredEditorTheme = (): string => {
-  return readLocalStorageItem(EDITOR_THEME_STORAGE_KEY) || "default";
+  const stored = readLocalStorageItem(EDITOR_THEME_STORAGE_KEY) || "default";
+  if (stored !== "marxico") return stored;
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(EDITOR_THEME_STORAGE_KEY, "default");
+    } catch {
+      // Private mode / blocked storage — preference stays session-only.
+    }
+  }
+  return "default";
 };
-
-const isHexColor = (value: unknown): value is string => typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value);
-
-const normalizeThemeColors = (value: Partial<ThemeColors> | undefined, fallback: ThemeColors): ThemeColors => ({
-  background: isHexColor(value?.background) ? value.background : fallback.background,
-  text: isHexColor(value?.text) ? value.text : fallback.text,
-  muted: isHexColor(value?.muted) ? value.muted : fallback.muted,
-  heading: isHexColor(value?.heading) ? value.heading : fallback.heading,
-  accent: isHexColor(value?.accent) ? value.accent : fallback.accent,
-  soft: isHexColor(value?.soft) ? value.soft : fallback.soft,
-  border: isHexColor(value?.border) ? value.border : fallback.border,
-});
 
 const normalizeCustomEditorTheme = (theme: CustomEditorTheme): CustomEditorTheme => ({
   ...theme,
@@ -270,8 +263,8 @@ export const getStoredCustomEditorThemes = (): CustomEditorTheme[] => {
       if (oldTheme && typeof oldTheme.name === "string") {
         const migratedTheme: CustomEditorTheme = {
           id: "custom-migrated",
-          name: oldTheme.name || "My custom theme",
-          light: {
+          name: oldTheme.name || DEFAULT_CUSTOM_EDITOR_THEME.name,
+          light: normalizeThemeColors({
             background: oldTheme.background || DEFAULT_CUSTOM_LIGHT_COLORS.background,
             text: oldTheme.text || DEFAULT_CUSTOM_LIGHT_COLORS.text,
             muted: oldTheme.muted || DEFAULT_CUSTOM_LIGHT_COLORS.muted,
@@ -279,7 +272,7 @@ export const getStoredCustomEditorThemes = (): CustomEditorTheme[] => {
             accent: oldTheme.accent || DEFAULT_CUSTOM_LIGHT_COLORS.accent,
             soft: oldTheme.soft || DEFAULT_CUSTOM_LIGHT_COLORS.soft,
             border: oldTheme.border || DEFAULT_CUSTOM_LIGHT_COLORS.border,
-          },
+          }, DEFAULT_CUSTOM_LIGHT_COLORS),
           dark: DEFAULT_CUSTOM_DARK_COLORS,
           customCss: "",
         };

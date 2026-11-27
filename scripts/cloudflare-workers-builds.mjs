@@ -108,6 +108,7 @@ const buildVariables = () => {
     "AUTH_LOGIN_IP_COOLDOWN_SECONDS",
     "DEMO_MODE",
     "DEMO_RESET_CRON",
+    "CLOUDFLARE_IMAGES",
     "CUSTOM_DOMAIN",
     "ROUTE_PATTERN",
   ];
@@ -139,6 +140,7 @@ const triggerPayload = (workerTag, repoConnectionUuid, buildTokenUuid) => ({
   branch_excludes: [],
   path_includes: ["*"],
   path_excludes: [
+    "marketing/video/*",
     "apps/site/*",
     "apps/mobile/*",
     "apps/extension/*",

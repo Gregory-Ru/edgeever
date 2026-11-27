@@ -1,19 +1,30 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type Ref, type RefObject } from "react";
+import { createPortal } from "react-dom";
+import type { Transaction } from "@tiptap/pm/state";
 import type { Editor } from "@tiptap/react";
-import { ChevronDown, ChevronRight, ListTree } from "lucide-react";
+import { ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, ListTree } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { buildOutlineTree, type OutlineItem, type OutlineTreeItem } from "@/lib/editor-outline";
+import { mapCollapsedOutlinePositions, readOutlineSnapshot, restoreOutlinePositions, writeOutlineSnapshot, type OutlineSnapshot } from "@/lib/editor-outline-state";
 import { cn } from "@/lib/utils";
 import { EDITOR_OUTLINE_WIDTH } from "@/lib/workspace-ui";
 
 type EditorOutlineProps = {
   editor: Editor | null;
+  memoId: string;
+  editingMemoIdRef: RefObject<string | null>;
   scrollContainer: HTMLDivElement | null;
+  // Non-scrolling slot at the editor pane's top-right. The collapsed button
+  // portals here so it stays put while the note scrolls.
+  collapsedAnchor: HTMLElement | null;
   collapsed: boolean;
   shortcutLabel: string;
   onCollapsedChange: (collapsed: boolean) => void;
+  contentRef?: Ref<HTMLElement>;
 };
+
+const OUTLINE_INDENT = 12;
 
 const stripLeadingEmoji = (str: string): string => {
   const leadingEmojiRegex = /^(?:(?:[\u0030-\u0039#*]\uFE0F?\u20E3|\p{Extended_Pictographic}|[\u2460-\u24FF\u2600-\u27BF\u2B00-\u2BFF])[\uFE00-\uFE0F\u200D]*\s*)+/u;
@@ -29,13 +40,9 @@ const getOutlineItems = (editor: Editor): OutlineItem[] => {
     }
 
     const text = node.textContent.trim();
-    if (text) {
-      items.push({
-        level: Number(node.attrs.level) || 1,
-        pos,
-        text,
-      });
-    }
+    // Keep empty headings in the identity snapshot: clearing a title before
+    // retyping it must not discard its folding choice.
+    items.push({ level: Number(node.attrs.level) || 1, pos, text });
   });
 
   return items;
@@ -47,7 +54,7 @@ const sameOutlineItems = (left: OutlineItem[], right: OutlineItem[]) =>
     return other?.level === item.level && other.pos === item.pos && other.text === item.text;
   });
 
-export const EditorOutline = ({ editor, scrollContainer, collapsed, shortcutLabel, onCollapsedChange }: EditorOutlineProps) => {
+export const EditorOutline = ({ editor, memoId, editingMemoIdRef, scrollContainer, collapsedAnchor, collapsed, shortcutLabel, onCollapsedChange, contentRef }: EditorOutlineProps) => {
   const { t } = useTranslation();
   const [items, setItems] = useState<OutlineItem[]>([]);
   const [activePos, setActivePos] = useState<number | null>(null);
@@ -55,15 +62,63 @@ export const EditorOutline = ({ editor, scrollContainer, collapsed, shortcutLabe
   const scrollTrackingPausedUntilRef = useRef(0);
   const tree = useMemo(() => buildOutlineTree(items), [items]);
 
-  const refresh = useCallback(() => {
-    if (!editor || editor.isDestroyed) {
-      setItems([]);
-      return;
-    }
+  const snapshotRef = useRef<OutlineSnapshot>({ items: [], collapsed: [] });
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const save = useCallback(() => {
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(() => {
+      writeOutlineSnapshot(memoId, snapshotRef.current);
+      saveTimerRef.current = null;
+    }, 250);
+  }, [memoId]);
 
-    const nextItems = getOutlineItems(editor);
-    setItems((currentItems) => (sameOutlineItems(currentItems, nextItems) ? currentItems : nextItems));
-  }, [editor]);
+  useEffect(() => {
+    if (!editor || editor.isDestroyed || editingMemoIdRef.current !== memoId) return;
+    const initialItems = getOutlineItems(editor);
+    const initialCollapsed = restoreOutlinePositions(readOutlineSnapshot(memoId), initialItems);
+    snapshotRef.current = { items: initialItems, collapsed: [...initialCollapsed] };
+    setItems(initialItems.filter((item) => item.text));
+    setCollapsedPositions(initialCollapsed);
+
+    const refresh = ({ transaction }: { transaction: Transaction }) => {
+      if (!transaction.docChanged || editingMemoIdRef.current !== memoId || editor.isDestroyed) return;
+      const nextItems = getOutlineItems(editor);
+      const previous = snapshotRef.current;
+      // Draft hydration, source-mode edits and remote refreshes may replace the
+      // entire document. Transaction positions cannot identify headings then.
+      const replacesDocument = transaction.mapping.maps.some((map) => {
+        let replaces = false;
+        map.forEach((from, to) => { if (from === 0 && to >= transaction.before.content.size) replaces = true; });
+        return replaces;
+      });
+      const nextCollapsed = replacesDocument
+        ? restoreOutlinePositions(previous, nextItems)
+        : mapCollapsedOutlinePositions(new Set(previous.collapsed), transaction.mapping, nextItems);
+      snapshotRef.current = { items: nextItems, collapsed: [...nextCollapsed] };
+      const visibleItems = nextItems.filter((item) => item.text);
+      setItems((current) => sameOutlineItems(current, visibleItems) ? current : visibleItems);
+      setCollapsedPositions(nextCollapsed);
+      save();
+    };
+    const flush = () => {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+      writeOutlineSnapshot(memoId, snapshotRef.current);
+    };
+    editor.on("transaction", refresh);
+    window.addEventListener("pagehide", flush);
+    return () => {
+      editor.off("transaction", refresh);
+      window.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, [editor, memoId, editingMemoIdRef, save]);
+
+  const changeCollapsedPositions = (next: Set<number>) => {
+    snapshotRef.current = { ...snapshotRef.current, collapsed: [...next] };
+    setCollapsedPositions(next);
+    writeOutlineSnapshot(memoId, snapshotRef.current);
+  };
 
   const updateActiveItem = useCallback(() => {
     if (!editor || editor.isDestroyed || items.length === 0) {
@@ -81,30 +136,19 @@ export const EditorOutline = ({ editor, scrollContainer, collapsed, shortcutLabe
   }, [editor, items]);
 
   useEffect(() => {
-    refresh();
     if (!editor) {
       return;
     }
 
-    editor.on("update", refresh);
     editor.on("selectionUpdate", updateActiveItem);
     return () => {
-      editor.off("update", refresh);
       editor.off("selectionUpdate", updateActiveItem);
     };
-  }, [editor, refresh, updateActiveItem]);
+  }, [editor, updateActiveItem]);
 
   useEffect(() => {
     updateActiveItem();
   }, [updateActiveItem]);
-
-  useEffect(() => {
-    const availablePositions = new Set(items.map((item) => item.pos));
-    setCollapsedPositions((current) => {
-      const next = new Set([...current].filter((pos) => availablePositions.has(pos)));
-      return next.size === current.size ? current : next;
-    });
-  }, [items]);
 
   useEffect(() => {
     if (!scrollContainer || items.length === 0) {
@@ -179,16 +223,21 @@ export const EditorOutline = ({ editor, scrollContainer, collapsed, shortcutLabe
   };
 
   const toggleItem = (pos: number) => {
-    setCollapsedPositions((current) => {
-      const next = new Set(current);
-      if (next.has(pos)) {
-        next.delete(pos);
-      } else {
-        next.add(pos);
-      }
-      return next;
-    });
+    const next = new Set(snapshotRef.current.collapsed);
+    if (next.has(pos)) next.delete(pos);
+    else next.add(pos);
+    changeCollapsedPositions(next);
   };
+
+  const parentPositions = useMemo(() => {
+    const positions: number[] = [];
+    const visit = (nodes: OutlineTreeItem[]) => nodes.forEach((node) => {
+      if (node.children.length) positions.push(node.pos);
+      visit(node.children);
+    });
+    visit(tree);
+    return positions;
+  }, [tree]);
 
   const renderItems = (treeItems: OutlineTreeItem[], depth = 0) => (
     <ol className={cn("space-y-0.5", depth > 0 && "py-0.5")}>
@@ -203,23 +252,19 @@ export const EditorOutline = ({ editor, scrollContainer, collapsed, shortcutLabe
           <li key={item.pos}>
             <div
               className={cn(
-                "group flex min-h-8 items-center rounded-[6px] pr-2 text-[13px] leading-5 transition-colors duration-150",
+                "relative group flex min-h-8 items-center rounded-[6px] pr-2 text-[12px] leading-5 transition-colors duration-150",
                 isActive
-                  ? "bg-slate-100 text-[#262626]"
-                  : "text-[#3f3f3f] hover:bg-slate-50/70 hover:text-[#262626]"
+                  ? "bg-slate-100 text-slate-900"
+                  : "text-slate-700 hover:bg-slate-50/70 hover:text-slate-900"
               )}
-              style={{
-                marginLeft: `${depth * -24}px`,
-                paddingLeft: `${depth * 24}px`,
-                width: `calc(100% + ${depth * 24}px)`,
-              }}
+              style={{ paddingLeft: depth * OUTLINE_INDENT }}
             >
               {hasChildren ? (
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <button
                       type="button"
-                      className="flex h-7 w-6 shrink-0 items-center justify-center rounded text-slate-400 transition-colors hover:bg-slate-200/70 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/60"
+                      className="flex h-7 w-6 shrink-0 items-center justify-center rounded text-slate-400 transition-colors hover:bg-slate-200/70 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20"
                       onClick={() => toggleItem(item.pos)}
                       aria-label={toggleLabel}
                       aria-expanded={!itemCollapsed}
@@ -239,7 +284,7 @@ export const EditorOutline = ({ editor, scrollContainer, collapsed, shortcutLabe
 
               <button
                 type="button"
-                className="min-w-0 flex-1 truncate py-1 text-left font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/60"
+                className="min-w-0 flex-1 truncate py-1 text-left font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20"
                 onClick={() => jumpToHeading(item)}
                 aria-current={isActive ? "location" : undefined}
               >
@@ -248,7 +293,12 @@ export const EditorOutline = ({ editor, scrollContainer, collapsed, shortcutLabe
             </div>
 
             {hasChildren && !itemCollapsed && (
-              <div className="ml-3 border-l border-slate-200/90 pl-3">
+              <div className="relative">
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-y-0 border-l border-slate-200/90"
+                  style={{ left: `calc(${depth * OUTLINE_INDENT}px + 0.75rem)` }}
+                />
                 {renderItems(item.children, depth + 1)}
               </div>
             )}
@@ -264,20 +314,18 @@ export const EditorOutline = ({ editor, scrollContainer, collapsed, shortcutLabe
 
   const outlineToggleLabel = `${t(collapsed ? "editor.showOutline" : "editor.hideOutline")} (${shortcutLabel})`;
 
-  return (
+  const outline = (
     <TooltipProvider delayDuration={350} skipDelayDuration={100}>
       <aside
         className={cn(
           "select-none overflow-x-hidden",
           collapsed
-            ? "absolute right-2 top-6 z-10 h-8 w-8 overflow-hidden"
-            : "sticky top-6 h-fit max-h-[calc(100vh-8rem)] shrink-0 overflow-y-auto py-2"
+            ? "pointer-events-auto absolute inset-0 overflow-hidden"
+            : "sticky top-6 h-fit max-h-[calc(100vh-8rem)] shrink-0 overflow-y-auto pt-2 pb-16"
         )}
-        style={{
-          ...(!collapsed ? { width: EDITOR_OUTLINE_WIDTH } : {}),
-          fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif',
-        }}
+        style={!collapsed ? { width: EDITOR_OUTLINE_WIDTH } : undefined}
         aria-label={t("editor.outline")}
+        data-editor-outline={collapsed ? "collapsed" : "expanded"}
       >
         <div className={cn("flex", collapsed ? "justify-center" : "mb-3 justify-between px-1")}>
           <Tooltip>
@@ -285,7 +333,7 @@ export const EditorOutline = ({ editor, scrollContainer, collapsed, shortcutLabe
               <button
                 type="button"
                 className={cn(
-                  "group flex items-center text-left text-[11px] font-bold uppercase tracking-wider text-slate-400 transition-colors hover:text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/60",
+                  "group flex items-center text-left text-xs font-bold uppercase tracking-wider text-slate-500 transition-colors hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20",
                   collapsed ? "h-7 w-7 justify-center rounded-md hover:bg-slate-100" : "gap-1.5 rounded-sm"
                 )}
                 onClick={() => onCollapsedChange(!collapsed)}
@@ -304,14 +352,45 @@ export const EditorOutline = ({ editor, scrollContainer, collapsed, shortcutLabe
             </TooltipTrigger>
             <TooltipContent side="left">{outlineToggleLabel}</TooltipContent>
           </Tooltip>
+          {!collapsed && parentPositions.length > 0 && (
+            <div className="flex shrink-0 items-center gap-0.5">
+              {([
+                ["editor.collapseAllOutline", ChevronsDownUp, true],
+                ["editor.expandAllOutline", ChevronsUpDown, false],
+              ] as const).map(([label, Icon, collapseAll]) => (
+                <Tooltip key={label}>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      className="flex h-7 w-7 items-center justify-center rounded text-slate-500 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20 disabled:opacity-40"
+                      aria-label={t(label)}
+                      disabled={collapseAll ? parentPositions.every((pos) => collapsedPositions.has(pos)) : collapsedPositions.size === 0}
+                      onClick={() => changeCollapsedPositions(new Set(collapseAll ? parentPositions : []))}
+                    >
+                      <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent>{t(label)}</TooltipContent>
+                </Tooltip>
+              ))}
+            </div>
+          )}
         </div>
 
         {!collapsed && (
-          <nav className="pr-2" aria-label={t("editor.outline")}>
+          <nav ref={contentRef} className="pr-2" aria-label={t("editor.outline")}>
             {renderItems(tree)}
           </nav>
         )}
       </aside>
     </TooltipProvider>
   );
+
+  // Absolute inside the note scroller is tied to the document top, so the
+  // button scrolls away. The anchor sits on the pane and does not scroll.
+  if (collapsed) {
+    return collapsedAnchor ? createPortal(outline, collapsedAnchor) : null;
+  }
+
+  return outline;
 };

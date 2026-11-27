@@ -1,8 +1,10 @@
 import type { MemoDetail } from "@edgeever/shared";
 import type { Hono } from "hono";
-import type { AppEnv } from "./api-context";
-import { mapNotebook, type NotebookRow } from "./notebook-service";
+import type { AppContext, AppEnv } from "./api-context";
+import { apiError } from "./http-errors";
+import { inboxNotebookIdentitySql, mapNotebook, type NotebookRow } from "./notebook-service";
 import { getWorkspaceId, requireScopes } from "./request-auth";
+import { resolveRequestNotebookAccess } from "./token-notebook-access";
 
 type MobileSyncChangeRow = {
   id: number | null;
@@ -40,29 +42,100 @@ type SyncRouteDependencies = {
   mapMemoDetail: (row: SyncMemoDetailRow) => MemoDetail;
 };
 
+// Cloudflare D1 accepts at most 100 bound parameters per query. Each detail
+// query also binds the workspace id, so keep entity batches comfortably below
+// that ceiling. A large import can place 200 distinct entities in one change
+// page; querying all of them in one IN clause would make sync return HTTP 500.
+const SYNC_DETAIL_ID_BATCH_SIZE = 90;
+
+// A deleted memo can outlive its original notebook: users may move every active
+// memo to trash and then delete the now-empty notebook. Local mirrors only cache
+// active notebooks, so expose the same destination used by restoreMemosRecord
+// instead of returning a dangling notebook id.
+const syncMemoNotebookIdSql = `CASE
+  WHEN EXISTS (
+    SELECT 1 FROM notebooks source_notebook
+    WHERE source_notebook.id = m.notebook_id
+      AND source_notebook.workspace_id = m.workspace_id
+      AND source_notebook.is_deleted = 0
+  ) THEN m.notebook_id
+  ELSE COALESCE((
+    SELECT inbox.id FROM notebooks inbox
+    WHERE inbox.workspace_id = m.workspace_id
+      AND inbox.is_deleted = 0
+      AND ${inboxNotebookIdentitySql("inbox")}
+    ORDER BY CASE
+      WHEN inbox.id = inbox.workspace_id || '_inbox' THEN 0
+      WHEN inbox.id = 'nb_inbox' THEN 1
+      ELSE 2
+    END
+    LIMIT 1
+  ), m.notebook_id)
+END`;
+
+// Keep active notebook snapshots self-contained even if historical data has an
+// active child whose parent was deleted. The server remains authoritative; the
+// mirror simply presents that orphan as a root notebook.
+const syncNotebookParentIdSql = `CASE
+  WHEN n.parent_id IS NULL OR EXISTS (
+    SELECT 1 FROM notebooks parent_notebook
+    WHERE parent_notebook.id = n.parent_id
+      AND parent_notebook.workspace_id = n.workspace_id
+      AND parent_notebook.is_deleted = 0
+  ) THEN n.parent_id
+  ELSE NULL
+END`;
+
+const splitSyncDetailIds = (ids: string[]) => {
+  const batches: string[][] = [];
+  for (let index = 0; index < ids.length; index += SYNC_DETAIL_ID_BATCH_SIZE) {
+    batches.push(ids.slice(index, index + SYNC_DETAIL_ID_BATCH_SIZE));
+  }
+  return batches;
+};
+
 export const registerSyncRoutes = (
   app: Hono<AppEnv>,
   dependencies: SyncRouteDependencies,
 ) => {
+  // Full-sync protocols assume a complete workspace snapshot; a
+  // notebook-restricted token would silently produce a partial one.
+  const denyRestricted = async (context: AppContext) => {
+    const notebookAccess = await resolveRequestNotebookAccess(context);
+    return notebookAccess.restricted
+      ? apiError(
+          context,
+          "notebook_access_denied",
+          "This API token is restricted to specific notebooks and cannot sync the whole workspace. Update the token's notebook access in EdgeEver settings.",
+          403,
+        )
+      : null;
+  };
+
   app.get("/api/v1/sync/bootstrap", async (context) => {
     const denied = requireScopes(context, "read:notebooks", "read:memos");
     if (denied) return denied;
+    const restricted = await denyRestricted(context);
+    if (restricted) return restricted;
 
     const workspaceId = getWorkspaceId(context);
     const limit = dependencies.clampNumber(Number(context.req.query("limit") ?? 100), 1, 200);
     const afterId = context.req.query("afterId")?.trim() ?? "";
+    // Initial metadata is needed once; later pages can use the first snapshot.
+    // Keep the historical response for clients that do not opt out.
+    const includeMetadata = !afterId || context.req.query("includeMetadata") !== "0";
     const [notebookRows, memoRows, totalRow, cursorRow] = await Promise.all([
-      context.env.storage.db.prepare(
-        `SELECT n.id, n.parent_id, n.name, n.slug, n.icon, n.color, n.sort_order,
+      includeMetadata ? context.env.storage.db.prepare(
+        `SELECT n.id, ${syncNotebookParentIdSql} AS parent_id, n.name, n.slug, n.icon, n.color, n.text_color, n.color_target, n.is_bold, n.icon_inverted, n.row_inverted, n.sort_order,
                 n.created_at, n.updated_at, COUNT(m.id) AS memo_count, MAX(m.updated_at) AS last_memo_updated_at
          FROM notebooks n
          LEFT JOIN memos m ON m.notebook_id = n.id AND m.workspace_id = n.workspace_id AND m.is_deleted = 0
          WHERE n.workspace_id = ? AND n.is_deleted = 0
-         GROUP BY n.id, n.parent_id, n.name, n.slug, n.icon, n.color, n.sort_order, n.created_at, n.updated_at
+         GROUP BY n.id, n.parent_id, n.name, n.slug, n.icon, n.color, n.text_color, n.color_target, n.is_bold, n.icon_inverted, n.row_inverted, n.sort_order, n.created_at, n.updated_at
          ORDER BY n.sort_order ASC, n.name ASC`,
-      ).bind(workspaceId).all<NotebookRow>(),
+      ).bind(workspaceId).all<NotebookRow>() : Promise.resolve({ results: [] as NotebookRow[] }),
       context.env.storage.db.prepare(
-        `SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned,
+        `SELECT m.id, ${syncMemoNotebookIdSql} AS notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned,
                 m.is_archived, m.is_deleted, m.created_at, m.updated_at, m.deleted_at, mc.revision,
                 mc.content_json, mc.content_markdown, mc.content_text, mc.content_hash,
                 m.source_memo_ids, m.merge_source_count, m.merged_into_memo_id
@@ -72,9 +145,9 @@ export const registerSyncRoutes = (
          ORDER BY m.id ASC
          LIMIT ?`,
       ).bind(workspaceId, afterId, limit + 1).all<SyncMemoDetailRow>(),
-      context.env.storage.db.prepare(
+      includeMetadata ? context.env.storage.db.prepare(
         `SELECT COUNT(*) AS count FROM memos WHERE workspace_id = ?`,
-      ).bind(workspaceId).first<{ count: number }>(),
+      ).bind(workspaceId).first<{ count: number }>() : Promise.resolve(null),
       context.env.storage.db.prepare(
         `SELECT w.created_at AS sync_identity,
                 COALESCE((
@@ -92,7 +165,7 @@ export const registerSyncRoutes = (
       memos: page.map(dependencies.mapMemoDetail),
       snapshotCursor: cursorRow?.cursor ?? 0,
       syncIdentity: cursorRow?.sync_identity,
-      totalCount: totalRow?.count ?? page.length,
+      ...(includeMetadata ? { totalCount: totalRow?.count ?? page.length } : {}),
       nextAfterId: memoRows.results.length > limit ? page.at(-1)?.id ?? null : null,
     });
   });
@@ -100,6 +173,8 @@ export const registerSyncRoutes = (
   app.get("/api/v1/sync/changes", async (context) => {
     const denied = requireScopes(context, "read:notebooks", "read:memos");
     if (denied) return denied;
+    const restricted = await denyRestricted(context);
+    if (restricted) return restricted;
 
     const workspaceId = getWorkspaceId(context);
     const cursor = dependencies.clampNumber(
@@ -150,33 +225,37 @@ export const registerSyncRoutes = (
     const notebookIds = Array.from(new Set(compactedPage
       .filter((change) => change.entity_type === "notebook" && change.operation === "upsert")
       .map((change) => change.entity_id)));
-    const memoPlaceholders = memoIds.map(() => "?").join(", ");
-    const notebookPlaceholders = notebookIds.map(() => "?").join(", ");
-    const [memoRows, notebookRows] = await Promise.all([
-      memoIds.length > 0
-        ? context.env.storage.db.prepare(
-          `SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned,
+    const [memoRowBatches, notebookRowBatches] = await Promise.all([
+      Promise.all(splitSyncDetailIds(memoIds).map((batch) => {
+        const placeholders = batch.map(() => "?").join(", ");
+        return context.env.storage.db.prepare(
+          `SELECT m.id, ${syncMemoNotebookIdSql} AS notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned,
                   m.is_archived, m.is_deleted, m.created_at, m.updated_at, m.deleted_at, mc.revision,
                   mc.content_json, mc.content_markdown, mc.content_text, mc.content_hash,
                   m.source_memo_ids, m.merge_source_count, m.merged_into_memo_id
            FROM memos m
            INNER JOIN memo_contents mc ON mc.memo_id = m.id
-           WHERE m.workspace_id = ? AND m.id IN (${memoPlaceholders})`,
-        ).bind(workspaceId, ...memoIds).all<SyncMemoDetailRow>()
-        : Promise.resolve({ results: [] as SyncMemoDetailRow[] }),
-      notebookIds.length > 0
-        ? context.env.storage.db.prepare(
-          `SELECT n.id, n.parent_id, n.name, n.slug, n.icon, n.color, n.sort_order,
+           WHERE m.workspace_id = ? AND m.id IN (${placeholders})`,
+        ).bind(workspaceId, ...batch).all<SyncMemoDetailRow>();
+      })),
+      Promise.all(splitSyncDetailIds(notebookIds).map((batch) => {
+        const placeholders = batch.map(() => "?").join(", ");
+        return context.env.storage.db.prepare(
+          `SELECT n.id, ${syncNotebookParentIdSql} AS parent_id, n.name, n.slug, n.icon, n.color, n.text_color, n.color_target, n.is_bold, n.icon_inverted, n.row_inverted, n.sort_order,
                   n.created_at, n.updated_at, COUNT(m.id) AS memo_count, MAX(m.updated_at) AS last_memo_updated_at
            FROM notebooks n
            LEFT JOIN memos m ON m.notebook_id = n.id AND m.workspace_id = n.workspace_id AND m.is_deleted = 0
-           WHERE n.workspace_id = ? AND n.is_deleted = 0 AND n.id IN (${notebookPlaceholders})
-           GROUP BY n.id, n.parent_id, n.name, n.slug, n.icon, n.color, n.sort_order, n.created_at, n.updated_at`,
-        ).bind(workspaceId, ...notebookIds).all<NotebookRow>()
-        : Promise.resolve({ results: [] as NotebookRow[] }),
+           WHERE n.workspace_id = ? AND n.is_deleted = 0 AND n.id IN (${placeholders})
+         GROUP BY n.id, n.parent_id, n.name, n.slug, n.icon, n.color, n.text_color, n.color_target, n.is_bold, n.icon_inverted, n.row_inverted, n.sort_order, n.created_at, n.updated_at`,
+        ).bind(workspaceId, ...batch).all<NotebookRow>();
+      })),
     ]);
-    const memosById = new Map(memoRows.results.map((row) => [row.id, dependencies.mapMemoDetail(row)]));
-    const notebooksById = new Map(notebookRows.results.map((row) => [row.id, mapNotebook(row)]));
+    const memosById = new Map(memoRowBatches
+      .flatMap((batch) => batch.results)
+      .map((row) => [row.id, dependencies.mapMemoDetail(row)]));
+    const notebooksById = new Map(notebookRowBatches
+      .flatMap((batch) => batch.results)
+      .map((row) => [row.id, mapNotebook(row)]));
     const changes = compactedPage.map((change) => {
       if (change.entity_type === "memo") {
         const memo = change.operation === "upsert" ? memosById.get(change.entity_id) ?? null : null;

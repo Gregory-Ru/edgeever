@@ -1,29 +1,28 @@
 ---
-import { getLocalizedPath, getSiteLocale, siteCopy, siteLocaleDataAttribute } from "@/i18n";
+import { getLocalizedPath, getSiteLocale, siteCopy, siteLocaleDataAttribute, siteLocaleLabels, siteLocales, type SiteLocale } from "@/i18n";
 
-const { pathname, compact = false } = Astro.props;
+interface Props {
+  pathname: string;
+  compact?: boolean;
+  alternateLocales?: readonly SiteLocale[];
+}
+
+const { pathname, compact = false, alternateLocales = siteLocales } = Astro.props;
 const locale = getSiteLocale(pathname);
 const copy = siteCopy[locale].nav;
-const languageOptions = [
-  {
-    locale: "zh-CN",
-    label: "简体中文",
-    path: getLocalizedPath("zh-CN", pathname),
-  },
-  {
-    locale: "en-US",
-    label: "English",
-    path: getLocalizedPath("en-US", pathname),
-  },
-];
+const languageOptions = alternateLocales.map((item) => ({
+  locale: item,
+  label: siteLocaleLabels[item],
+  path: getLocalizedPath(item, pathname),
+}));
 const currentLanguageLabel = languageOptions.find((item) => item.locale === locale)?.label ?? copy.language;
 ---
 
 <details class:list={["group relative", compact && "w-full"]}>
   <summary
     class:list={[
-      "flex cursor-pointer list-none items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white text-gray-600 transition hover:border-slate-300 hover:text-gray-900 [&::-webkit-details-marker]:hidden",
-      compact ? "w-full px-3 py-2 text-sm" : "px-3 py-2 text-sm",
+      "flex cursor-pointer list-none items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white text-gray-600 transition hover:border-slate-300 hover:text-gray-900 [&::-webkit-details-marker]:hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 focus-visible:ring-offset-2",
+      compact ? "w-full min-h-11 px-3 py-2 text-sm" : "px-3 py-2 text-sm",
     ]}
     aria-label={copy.languageMenu}
   >

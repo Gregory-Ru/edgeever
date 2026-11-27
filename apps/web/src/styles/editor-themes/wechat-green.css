@@ -16,13 +16,13 @@
 
 :root.dark .edgeever-editor[data-editor-theme="wechat-green"]:not([data-editor-theme="default"]) {
   --editor-theme-bg: var(--workspace-editor);
-  --editor-theme-text: #d7ded9;
-  --editor-theme-muted: #9aa69e;
-  --editor-theme-heading: #f5f7f5;
+  --editor-theme-text: #dedede;
+  --editor-theme-muted: #a3a3a3;
+  --editor-theme-heading: #f5f5f5;
   --editor-theme-accent: #3ecf78;
-  --editor-theme-soft: #1c2a21;
-  --editor-theme-border: #314439;
-  --editor-theme-code-bg: #111a15;
+  --editor-theme-soft: #252525;
+  --editor-theme-border: #3b3b3b;
+  --editor-theme-code-bg: #151515;
   --editor-theme-code-text: #70dfa0;
 }
 
@@ -37,7 +37,9 @@
 .edgeever-editor[data-editor-theme="wechat-green"]:not([data-editor-theme="default"]) .ProseMirror h1,
 .edgeever-editor[data-editor-theme="wechat-green"]:not([data-editor-theme="default"]) .ProseMirror h2,
 .edgeever-editor[data-editor-theme="wechat-green"]:not([data-editor-theme="default"]) .ProseMirror h3,
-.edgeever-editor[data-editor-theme="wechat-green"]:not([data-editor-theme="default"]) .ProseMirror h4 {
+.edgeever-editor[data-editor-theme="wechat-green"]:not([data-editor-theme="default"]) .ProseMirror h4,
+.edgeever-editor[data-editor-theme="wechat-green"]:not([data-editor-theme="default"]) .ProseMirror h5,
+.edgeever-editor[data-editor-theme="wechat-green"]:not([data-editor-theme="default"]) .ProseMirror h6 {
   color: var(--editor-theme-heading);
   font-family: var(--editor-theme-font);
   margin: 1.8rem 0 0.8rem;
@@ -67,6 +69,24 @@
   letter-spacing: -0.01em;
   border: 0;
   padding-left: 0;
+}
+
+.edgeever-editor[data-editor-theme="wechat-green"]:not([data-editor-theme="default"]) .ProseMirror h4 {
+  font-size: 1.05rem;
+  font-weight: 600;
+  margin: 1.4rem 0 0.6rem;
+}
+
+.edgeever-editor[data-editor-theme="wechat-green"]:not([data-editor-theme="default"]) .ProseMirror h5 {
+  font-size: 1rem;
+  font-weight: 600;
+  margin: 1.25rem 0 0.5rem;
+}
+
+.edgeever-editor[data-editor-theme="wechat-green"]:not([data-editor-theme="default"]) .ProseMirror h6 {
+  font-size: 0.95rem;
+  font-weight: 600;
+  margin: 1.1rem 0 0.45rem;
 }
 
 .edgeever-editor[data-editor-theme="wechat-green"]:not([data-editor-theme="default"]) .ProseMirror strong {
@@ -132,13 +152,6 @@
   background: var(--editor-theme-soft);
   color: var(--editor-theme-heading);
   font-weight: 600;
-  border: 1px solid var(--editor-theme-border);
-  padding: 12px 16px;
-}
-
-.edgeever-editor[data-editor-theme="wechat-green"]:not([data-editor-theme="default"]) .ProseMirror td {
-  border: 1px solid var(--editor-theme-border);
-  padding: 12px 16px;
 }
 
 .edgeever-editor[data-editor-theme="wechat-green"]:not([data-editor-theme="default"]) .ProseMirror .edgeever-theme-block {

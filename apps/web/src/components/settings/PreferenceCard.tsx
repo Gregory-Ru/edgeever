@@ -1,7 +1,40 @@
-import { AlignHorizontalJustifyCenter, ChartNoAxesCombined, FileCode2, FileText, Image, Keyboard, Languages, MousePointerClick, Palette, RefreshCw, Sparkles } from "lucide-react";
-import { useState, useEffect } from "react";
+import { AlignLeft, AlignVerticalSpaceAround, AppWindow, BookOpenText, ChartNoAxesCombined, Code2, Heading, Highlighter, Image, Languages, ListTree, MousePointerClick, MoveHorizontal, Palette, Pilcrow, Quote, Sparkles, SpellCheck, SunMoon, Type } from "lucide-react";
+import { lazy, Suspense, useState, useEffect, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { writeSyncIntervalPreference, type EditorContentAlignment, type ShortcutSettings, type SyncIntervalPreference } from "@/lib/app-helpers";
+import type {
+  NoteProseEmphasisStyle,
+  NoteProseHeadingStyle,
+  NoteProsePatch,
+  NoteProsePaletteChoice,
+  NoteProseQuoteStyle,
+  ResolvedNoteProse,
+} from "@edgeever/shared";
+import {
+  DEFAULT_NOTE_PROSE_CSS,
+  MAX_NOTE_PROSE_CSS_BYTES,
+  NOTE_PROSE_EMPHASIS_STYLES,
+  NOTE_PROSE_FONT_SIZES,
+  NOTE_PROSE_HEADING_STYLES,
+  NOTE_PROSE_PARAGRAPH_SPACINGS,
+  NOTE_PROSE_TEXT_ALIGNS,
+  NOTE_PROSE_LETTER_SPACINGS,
+  parseNoteProseParagraphSpacing,
+  parseNoteProseTextAlign,
+  parseNoteProseLetterSpacing,
+  NOTE_PROSE_PALETTE_CHOICES,
+  NOTE_PROSE_PALETTES,
+  NOTE_PROSE_QUOTE_STYLES,
+  noteProseCssDropsDeclarations,
+} from "@edgeever/shared";
+import {
+  useNoteProseStylePreference,
+  writeNoteProseStylePreference,
+} from "@/lib/note-prose-style-preference";
+import {
+  EDITOR_SPELLCHECK_CHANGED_EVENT,
+  readEditorSpellcheckPreference,
+  writeEditorSpellcheckPreference,
+} from "@/lib/editor-spellcheck-preference";
 import {
   EDITOR_LINK_OPEN_MODE_CHANGED_EVENT,
   getStoredEditorLinkOpenMode,
@@ -13,22 +46,13 @@ import {
   readAiSelectionMenuPreference,
   writeAiSelectionMenuPreference,
 } from "@/lib/ai-selection-menu-preference";
-import {
-  AI_SPACE_SHORTCUT_CHANGED_EVENT,
-  readAiSpaceShortcutPreference,
-  writeAiSpaceShortcutPreference,
-} from "@/lib/ai-space-shortcut-preference";
-import {
-  PDF_PREVIEW_CHANGED_EVENT,
-  PDF_PREVIEW_STORAGE_KEY,
-  readPdfPreviewPreference,
-  writePdfPreviewPreference,
-  type PdfPreviewPreference,
-} from "@/lib/pdf-preview-preference";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { FontChoiceFields } from "./FontChoiceFields";
+import { SETTINGS_ITEM_ICON_CLASSNAME, SETTINGS_ITEM_TITLE_CLASSNAME } from "./settings-ui";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
   changeAppLocalePreference,
   getAppLocalePreference,
@@ -36,97 +60,96 @@ import {
   supportedLocales,
   type AppLocalePreference,
 } from "@/i18n";
-import { ShortcutSettingsItem } from "./ShortcutSettingsItem";
-import { CustomEditorThemeDialog } from "./CustomEditorThemeDialog";
 import {
-  MARKDOWN_THEME_PREFERENCES,
+  applyEditorBodyFontPreference,
+  readEditorBodyFontPreference,
+  writeEditorBodyFontPreference,
+  type EditorBodyFontPreference,
+} from "@/lib/editor-body-font";
+import { applyUiFontPreference, readUiFontPreference, writeUiFontPreference } from "@/lib/ui-font";
+import { syncPublishedNoteBodyFont } from "@/lib/published-note-body-font";
+import { useShowDescendantNotesPreference, writeShowDescendantNotesPreference } from "@/lib/descendant-notes-preference";
+import { LoginItemSettingsItem } from "./LoginItemSettingsItem";
+import { PicGoSettingsItem } from "./PicGoSettingsItem";
+import { NoteProseCssPreview } from "./NoteProseCssPreview";
+
+const NoteProseCssEditor = lazy(() => import("./NoteProseCssEditor").then((module) => ({ default: module.NoteProseCssEditor })));
+
+const PreferenceSection = ({ title, children }: { title: string; children: ReactNode }) => (
+  <section className="grid gap-2">
+    <h2 className="px-1 text-xs font-normal leading-5 text-slate-500">{title}</h2>
+    <div className="divide-y divide-slate-100 overflow-hidden rounded-xl border border-slate-200 bg-card">
+      {children}
+    </div>
+  </section>
+);
+import {
   MERMAID_THEME_PREFERENCES,
-  useEditorTheme,
-  useMarkdownTheme,
+  useAppearanceTheme,
   useMermaidTheme,
-  DEFAULT_CUSTOM_LIGHT_COLORS,
-  DEFAULT_CUSTOM_DARK_COLORS,
-  type CustomEditorTheme,
+  type ThemePreference,
 } from "../ThemeProvider";
 
+const NoteProsePaletteSwatch = ({ paletteId }: { paletteId: NoteProsePaletteChoice }) => (
+  <span
+    aria-hidden
+    className={`h-3 w-6 shrink-0 rounded-[2px] shadow-[inset_0_0_0_1px_rgba(0,0,0,0.14)] ${paletteId === "native" ? "bg-foreground" : ""}`}
+    style={paletteId === "native" ? undefined : { backgroundColor: NOTE_PROSE_PALETTES[paletteId].accent }}
+  />
+);
+
+const NOTE_PROSE_LINE_HEIGHT_OPTIONS = [
+  { value: "1.5", labelKey: "settings.editorBodyLineHeights.compact" },
+  { value: "1.65", labelKey: "settings.editorBodyLineHeights.standard" },
+  { value: "2", labelKey: "settings.editorBodyLineHeights.relaxed" },
+] as const;
+
+export type PreferenceSectionKey = "general" | "reading" | "editing";
+
 interface PreferenceCardProps {
+  section: PreferenceSectionKey;
   imageCompressionEnabled: boolean;
   onImageCompressionChange: (enabled: boolean) => void;
-  syncIntervalMs: number | null;
-  onSyncIntervalChange: (intervalMs: number | null) => void;
-  shortcutSettings: ShortcutSettings;
-  onShortcutSettingsChange: (settings: ShortcutSettings) => void;
-  editorContentAlignment: EditorContentAlignment;
-  onEditorContentAlignmentChange: (alignment: EditorContentAlignment) => void;
+  noteProse: ResolvedNoteProse;
+  onNoteProseChange: (patch: NoteProsePatch) => void;
 }
 
 export const PreferenceCard = ({
+  section,
   imageCompressionEnabled,
   onImageCompressionChange,
-  syncIntervalMs,
-  onSyncIntervalChange,
-  shortcutSettings,
-  onShortcutSettingsChange,
-  editorContentAlignment,
-  onEditorContentAlignmentChange,
+  noteProse,
+  onNoteProseChange,
 }: PreferenceCardProps) => {
   const { t } = useTranslation();
-  const {
-    editorTheme,
-    customEditorThemes,
-    setCustomEditorThemes,
-    setEditorTheme,
-  } = useEditorTheme();
+  const showDescendantNotes = useShowDescendantNotesPreference();
+  const { preference: appearancePreference, resolvedTheme, setPreference: setAppearancePreference } = useAppearanceTheme();
   const { mermaidThemePreference, setMermaidTheme } = useMermaidTheme();
-  const { markdownThemePreference, setMarkdownTheme } = useMarkdownTheme();
-  const [customThemeDialogOpen, setCustomThemeDialogOpen] = useState(false);
-  const [editingTheme, setEditingTheme] = useState<CustomEditorTheme | null>(null);
+  const [cssDialogOpen, setCssDialogOpen] = useState(false);
+  const [cssDraft, setCssDraft] = useState(noteProse.customCss);
+  const [cssPreviewTheme, setCssPreviewTheme] = useState<"light" | "dark">("light");
   const [activeLocalePreference, setActiveLocalePreference] = useState<AppLocalePreference>(() => getAppLocalePreference());
-  const [isMobile, setIsMobile] = useState(false);
   const [linkOpenMode, setLinkOpenMode] = useState<EditorLinkOpenMode>(() => getStoredEditorLinkOpenMode());
   const [aiSelectionMenuEnabled, setAiSelectionMenuEnabled] = useState(readAiSelectionMenuPreference);
-  const [aiSpaceShortcutEnabled, setAiSpaceShortcutEnabled] = useState(readAiSpaceShortcutPreference);
-  const [pdfPreviewPreference, setPdfPreviewPreference] = useState<PdfPreviewPreference>(readPdfPreviewPreference);
+  const [spellcheckEnabled, setSpellcheckEnabled] = useState(readEditorSpellcheckPreference);
+  const noteProseStyle = useNoteProseStylePreference();
+  const [editorBodyFont, setEditorBodyFont] = useState(readEditorBodyFontPreference);
+  const [uiFont, setUiFont] = useState(readUiFontPreference);
 
   useEffect(() => {
-    const mediaQuery = window.matchMedia("(max-width: 640px)");
-    setIsMobile(mediaQuery.matches);
-    const handler = (e: MediaQueryListEvent) => setIsMobile(e.matches);
-    mediaQuery.addEventListener("change", handler);
-    return () => mediaQuery.removeEventListener("change", handler);
-  }, []);
-
-  useEffect(() => {
-    const syncPreference = () => setPdfPreviewPreference(readPdfPreviewPreference());
-    const onPreferenceChanged = (event: Event) => {
-      const detail = (event as CustomEvent<PdfPreviewPreference>).detail;
-      setPdfPreviewPreference(detail === "collapsed" ? "collapsed" : "expanded");
-    };
-    const onStorage = (event: StorageEvent) => {
-      if (!event.key || event.key === PDF_PREVIEW_STORAGE_KEY) syncPreference();
-    };
-    window.addEventListener(PDF_PREVIEW_CHANGED_EVENT, onPreferenceChanged);
-    window.addEventListener("storage", onStorage);
-    return () => {
-      window.removeEventListener(PDF_PREVIEW_CHANGED_EVENT, onPreferenceChanged);
-      window.removeEventListener("storage", onStorage);
-    };
-  }, []);
-
-  useEffect(() => {
-    const syncPreference = () => setAiSpaceShortcutEnabled(readAiSpaceShortcutPreference());
+    const syncPreference = () => setSpellcheckEnabled(readEditorSpellcheckPreference());
     const onPreferenceChanged = (event: Event) => {
       const detail = (event as CustomEvent<boolean>).detail;
       if (typeof detail === "boolean") {
-        setAiSpaceShortcutEnabled(detail);
+        setSpellcheckEnabled(detail);
         return;
       }
       syncPreference();
     };
-    window.addEventListener(AI_SPACE_SHORTCUT_CHANGED_EVENT, onPreferenceChanged);
+    window.addEventListener(EDITOR_SPELLCHECK_CHANGED_EVENT, onPreferenceChanged);
     window.addEventListener("storage", syncPreference);
     return () => {
-      window.removeEventListener(AI_SPACE_SHORTCUT_CHANGED_EVENT, onPreferenceChanged);
+      window.removeEventListener(EDITOR_SPELLCHECK_CHANGED_EVENT, onPreferenceChanged);
       window.removeEventListener("storage", syncPreference);
     };
   }, []);
@@ -167,42 +190,21 @@ export const PreferenceCard = ({
     };
   }, []);
 
-  const activeCustom = customEditorThemes.find((t) => t.id === editorTheme);
-  const isPreset = editorTheme === "default" || editorTheme === "minimal-emerald" || editorTheme === "outline-emerald" || editorTheme === "wechat-green" || editorTheme === "modern-mint" || editorTheme === "marxico";
+  const cssDraftBytes = new TextEncoder().encode(cssDraft).byteLength;
 
-  const handleEditClick = () => {
-    if (activeCustom) {
-      setEditingTheme(activeCustom);
-    } else {
-      const newTheme: CustomEditorTheme = {
-        id: `custom-${Date.now()}`,
-        name: `New theme ${customEditorThemes.length + 1}`,
-        light: DEFAULT_CUSTOM_LIGHT_COLORS,
-        dark: DEFAULT_CUSTOM_DARK_COLORS,
-      };
-      setEditingTheme(newTheme);
-    }
-    setCustomThemeDialogOpen(true);
+  const openCssDialog = () => {
+    setCssDraft(noteProse.customCss.trim() ? noteProse.customCss : DEFAULT_NOTE_PROSE_CSS);
+    setCssPreviewTheme("light");
+    setCssDialogOpen(true);
   };
 
-  const handleSaveTheme = (saved: CustomEditorTheme) => {
-    const exists = customEditorThemes.some((t) => t.id === saved.id);
-    let nextThemes: CustomEditorTheme[];
-    if (exists) {
-      nextThemes = customEditorThemes.map((t) => (t.id === saved.id ? saved : t));
-    } else {
-      nextThemes = [...customEditorThemes, saved];
-    }
-    setCustomEditorThemes(nextThemes);
-    setEditorTheme(saved.id);
+  const resetCssDraft = () => {
+    setCssDraft(DEFAULT_NOTE_PROSE_CSS);
   };
 
-  const handleDeleteTheme = (idToDelete: string) => {
-    const nextThemes = customEditorThemes.filter((t) => t.id !== idToDelete);
-    setCustomEditorThemes(nextThemes);
-    if (editorTheme === idToDelete) {
-      setEditorTheme("default");
-    }
+  const saveCssDraft = () => {
+    onNoteProseChange({ customCss: cssDraft });
+    setCssDialogOpen(false);
   };
 
   const handleLocalePreferenceChange = (preference: AppLocalePreference) => {
@@ -210,329 +212,528 @@ export const PreferenceCard = ({
     void changeAppLocalePreference(preference);
   };
 
-  const syncIntervalPreference: SyncIntervalPreference =
-    syncIntervalMs === 300_000 ? "5m" : syncIntervalMs === 900_000 ? "15m" : syncIntervalMs === 1_800_000 ? "30m" : syncIntervalMs === 3_600_000 ? "1h" : syncIntervalMs === 7_200_000 ? "2h" : "30s";
+  const updateEditorBodyFont = (preference: EditorBodyFontPreference) => {
+    setEditorBodyFont(preference);
+    writeEditorBodyFontPreference(preference);
+    applyEditorBodyFontPreference(preference);
+    void syncPublishedNoteBodyFont();
+  };
+
+  const updateUiFont = (preference: EditorBodyFontPreference) => {
+    setUiFont(preference);
+    writeUiFontPreference(preference);
+    applyUiFontPreference(preference);
+  };
 
   return (
-    <Card className="w-full min-w-0 overflow-hidden shadow-none">
-      <CardHeader className="p-4">
-        <CardTitle className="flex items-center gap-2 text-sm">
-          <Image className="h-4 w-4 text-emerald-700" />
-          {t("settings.preferences")}
-        </CardTitle>
-      </CardHeader>
-      <CardContent className="divide-y divide-slate-100 p-0">
-        <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-          <div className="flex min-w-0 items-start gap-3">
-            <Languages className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
-            <div className="min-w-0">
-              <div className="text-sm font-semibold text-slate-900">{t("settings.languageTitle")}</div>
-              <div className="mt-0.5 text-xs leading-4 text-slate-500">{t("settings.languageDescription")}</div>
+    <div className="grid gap-6">
+      {section === "general" ? (
+        <PreferenceSection title={t("settings.groups.interface")}>
+          <LoginItemSettingsItem />
+          <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+            <div className="flex min-w-0 items-center gap-3">
+              <Languages className="h-4 w-4 shrink-0 text-slate-500" />
+              <div className="min-w-0">
+                <div className={SETTINGS_ITEM_TITLE_CLASSNAME}>{t("settings.languageTitle")}</div>
+              </div>
+            </div>
+            <div className="w-full shrink-0 sm:w-80">
+              <Select
+                value={activeLocalePreference}
+                onValueChange={(preference) => handleLocalePreferenceChange(preference as AppLocalePreference)}
+              >
+                <SelectTrigger aria-label={t("common.language")} className="h-9 bg-card">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="system">{t("settings.systemLanguage")}</SelectItem>
+                  {supportedLocales.map((locale) => (
+                    <SelectItem key={locale} value={locale}>
+                      {localeLabels[locale]}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
           </div>
-          <div className="w-full shrink-0 sm:w-80">
-            <Select
-              value={activeLocalePreference}
-              onValueChange={(preference) => handleLocalePreferenceChange(preference as AppLocalePreference)}
-            >
-              <SelectTrigger aria-label={t("common.language")} className="h-9 bg-white">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="system">{t("settings.systemLanguage")}</SelectItem>
-                {supportedLocales.map((locale) => (
-                  <SelectItem key={locale} value={locale}>
-                    {localeLabels[locale]}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        </div>
 
-        <div className="hidden min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4 lg:flex">
-          <div className="flex min-w-0 items-start gap-3">
-            <AlignHorizontalJustifyCenter className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
-            <div className="min-w-0">
-              <div className="text-sm font-semibold text-slate-900">{t("settings.editorContentAlignmentTitle")}</div>
-              <div className="mt-0.5 text-xs leading-4 text-slate-500">{t("settings.editorContentAlignmentDescription")}</div>
+          <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+            <div className="flex min-w-0 items-center gap-3">
+              <SunMoon className="h-4 w-4 shrink-0 text-slate-500" />
+              <div className="min-w-0">
+                <div className={SETTINGS_ITEM_TITLE_CLASSNAME}>{t("settings.themeTitle")}</div>
+              </div>
+            </div>
+            <div className="w-full shrink-0 sm:w-80">
+              <Select
+                value={appearancePreference}
+                onValueChange={(value) => setAppearancePreference(value as ThemePreference)}
+              >
+                <SelectTrigger aria-label={t("settings.themeTitle")} className="h-9 bg-card">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="system">{t("settings.themeSystem")}</SelectItem>
+                  <SelectItem value="light">{t("settings.themeLight")}</SelectItem>
+                  <SelectItem value="dark">{t("settings.themeDark")}</SelectItem>
+                </SelectContent>
+              </Select>
             </div>
           </div>
-          <div className="w-full shrink-0 sm:w-44">
-            <Select
-              value={editorContentAlignment}
-              onValueChange={(value) => onEditorContentAlignmentChange(value as EditorContentAlignment)}
-            >
-              <SelectTrigger aria-label={t("settings.editorContentAlignmentTitle")} className="h-9 bg-white">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="start">{t("settings.editorContentAlignments.start")}</SelectItem>
-                <SelectItem value="center">{t("settings.editorContentAlignments.center")}</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-        </div>
 
-        <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-          <div className="flex min-w-0 items-start gap-3">
-            <Palette className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
-            <div className="min-w-0">
-              <div className="text-sm font-semibold text-slate-900">{t("settings.editorThemeTitle")}</div>
-              <div className="mt-0.5 text-xs leading-4 text-slate-500">{t("settings.editorThemeDescription")}</div>
+          <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+            <div className="flex min-w-0 items-center gap-3">
+              <AppWindow className="h-4 w-4 shrink-0 text-slate-500" />
+              <div className="min-w-0">
+                <div className={SETTINGS_ITEM_TITLE_CLASSNAME}>{t("settings.uiFontTitle")}</div>
+              </div>
+            </div>
+            <FontChoiceFields
+              label={t("settings.uiFontTitle")}
+              scope="ui"
+              preference={uiFont}
+              onChange={updateUiFont}
+            />
+          </div>
+
+          <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+            <div className="flex min-w-0 items-center gap-3">
+              <ListTree className={SETTINGS_ITEM_ICON_CLASSNAME} />
+              <div className="min-w-0">
+                <div className={SETTINGS_ITEM_TITLE_CLASSNAME}>{t("settings.showDescendantNotesTitle")}</div>
+              </div>
+            </div>
+            <div className="flex w-full shrink-0 justify-start sm:w-44 sm:justify-end">
+              <Switch
+                checked={showDescendantNotes}
+                onCheckedChange={writeShowDescendantNotesPreference}
+                aria-label={t("settings.showDescendantNotesAria")}
+              />
             </div>
           </div>
-          <div className="flex w-full shrink-0 flex-col gap-2 sm:w-80 sm:flex-row">
-            <Select
-              value={isMobile && !isPreset ? "default" : editorTheme}
-              onValueChange={(value) => {
-                if (value === "create-new") {
-                  const newTheme: CustomEditorTheme = {
-                    id: `custom-${Date.now()}`,
-                    name: `New theme ${customEditorThemes.length + 1}`,
-                    light: DEFAULT_CUSTOM_LIGHT_COLORS,
-                    dark: DEFAULT_CUSTOM_DARK_COLORS,
-                  };
-                  setEditingTheme(newTheme);
-                  setCustomThemeDialogOpen(true);
-                } else {
-                  setEditorTheme(value);
-                }
-              }}
-            >
-              <SelectTrigger aria-label={t("settings.editorThemeTitle")} className="h-9 w-full min-w-0 flex-1 bg-white">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="default">{t("settings.editorThemes.default")}</SelectItem>
-                <SelectItem value="minimal-emerald">{t("settings.editorThemes.minimal-emerald")}</SelectItem>
-                <SelectItem value="outline-emerald">{t("settings.editorThemes.outline-emerald")}</SelectItem>
-                <SelectItem value="wechat-green">{t("settings.editorThemes.wechat-green")}</SelectItem>
-                <SelectItem value="modern-mint">{t("settings.editorThemes.modern-mint")}</SelectItem>
-                <SelectItem value="marxico">{t("settings.editorThemes.marxico")}</SelectItem>
-                {!isMobile && (
-                  <>
-                    {customEditorThemes.length > 0 && <div className="my-1 border-t border-slate-100" />}
-                    {customEditorThemes.map((theme) => (
-                      <SelectItem key={theme.id} value={theme.id}>
-                        {theme.name}
+        </PreferenceSection>
+      ) : null}
+
+      {section === "reading" ? (
+        <>
+          <PreferenceSection title={t("settings.groups.readingAppearance")}>
+            <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+              <div className="flex min-w-0 items-center gap-3">
+                <Palette className="h-4 w-4 shrink-0 text-slate-500" />
+                <div className="min-w-0">
+                  <div className={SETTINGS_ITEM_TITLE_CLASSNAME}>{t("settings.editorBodyPaletteTitle")}</div>
+                </div>
+              </div>
+              <div className="flex w-full shrink-0 flex-col gap-2 sm:w-80">
+                <Select
+                  value={noteProse.palette}
+                  onValueChange={(value) => onNoteProseChange({ palette: value as NoteProsePaletteChoice })}
+                >
+                  <SelectTrigger aria-label={t("settings.editorBodyPaletteTitle")} className="h-9 bg-card">
+                    <SelectValue>
+                      <span className="flex items-center gap-2">
+                        <NoteProsePaletteSwatch paletteId={noteProse.palette} />
+                        <span>{t(`settings.editorBodyPalettes.${noteProse.palette}`)}</span>
+                      </span>
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {NOTE_PROSE_PALETTE_CHOICES.map((paletteId) => (
+                      <SelectItem
+                        key={paletteId}
+                        value={paletteId}
+                        className="pr-2.5 [&>span:last-child]:flex [&>span:last-child]:min-w-0 [&>span:last-child]:flex-1"
+                      >
+                        <span className="flex w-full items-center justify-between gap-3">
+                          <span>{t(`settings.editorBodyPalettes.${paletteId}`)}</span>
+                          <NoteProsePaletteSwatch paletteId={paletteId} />
+                        </span>
                       </SelectItem>
                     ))}
-                    <div className="my-1 border-t border-slate-100" />
-                    <SelectItem value="create-new" className="text-emerald-700 font-medium">
-                      + {t("settings.customEditorTheme.create", "Create New Theme...")}
-                    </SelectItem>
-                  </>
-                )}
-              </SelectContent>
-            </Select>
-            {!isMobile && (
-              <Button variant="outline" className="h-9 shrink-0 px-3 text-sm" onClick={handleEditClick}>
-                {activeCustom ? t("settings.customEditorTheme.edit") : t("settings.customEditorTheme.customize", "Customize")}
-              </Button>
-            )}
-          </div>
-        </div>
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
 
-        <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-          <div className="flex min-w-0 items-start gap-3">
-            <FileCode2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
-            <div className="min-w-0">
-              <div className="text-sm font-semibold text-slate-900">{t("settings.markdownThemeTitle")}</div>
-              <div className="mt-0.5 text-xs leading-4 text-slate-500">{t("settings.markdownThemeDescription")}</div>
+            <div className="hidden min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4 lg:flex">
+              <div className="flex min-w-0 items-center gap-3">
+                <Code2 className="h-4 w-4 shrink-0 text-slate-500" />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <div className={SETTINGS_ITEM_TITLE_CLASSNAME}>{t("settings.editorBodyCssTitle")}</div>
+                    {noteProse.customCss?.trim() ? (
+                      <span className="inline-flex items-center rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                        {t("settings.editorBodyCssConfigured")}
+                      </span>
+                    ) : null}
+                  </div>
+                  <p className="text-xs leading-5 text-slate-500">{t("settings.accountSyncDescription")}</p>
+                </div>
+              </div>
+              <div className="w-full shrink-0 sm:w-auto">
+                <Button variant="outline" className="h-9 px-3 text-xs" onClick={openCssDialog}>
+                  {t("settings.editorBodyCssEdit")}
+                </Button>
+              </div>
+            </div>
+          </PreferenceSection>
+
+          <PreferenceSection title={t("settings.groups.reading")}>
+            <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+              <div className="flex min-w-0 items-center gap-3">
+                <BookOpenText className="h-4 w-4 shrink-0 text-slate-500" />
+                <div className="min-w-0">
+                  <div className={SETTINGS_ITEM_TITLE_CLASSNAME}>{t("settings.editorBodyFontTitle")}</div>
+                </div>
+              </div>
+              <FontChoiceFields
+                label={t("settings.editorBodyFontTitle")}
+                preference={editorBodyFont}
+                scope="editor"
+                onChange={updateEditorBodyFont}
+              />
+            </div>
+
+            <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+              <div className="flex min-w-0 items-center gap-3">
+                <Type className="h-4 w-4 shrink-0 text-slate-500" />
+                <div className="min-w-0">
+                  <div className={SETTINGS_ITEM_TITLE_CLASSNAME}>{t("settings.editorBodyFontSizeTitle")}</div>
+                </div>
+              </div>
+              <div className="w-full shrink-0 sm:w-80">
+                <Select
+                  value={String(noteProse.fontSize)}
+                  onValueChange={(value) => onNoteProseChange({ fontSize: Number(value) as ResolvedNoteProse["fontSize"] })}
+                >
+                  <SelectTrigger aria-label={t("settings.editorBodyFontSizeTitle")} className="h-9 bg-card">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {NOTE_PROSE_FONT_SIZES.map((size) => (
+                      <SelectItem key={size} value={String(size)}>{size}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+              <div className="flex min-w-0 items-center gap-3">
+                <AlignVerticalSpaceAround className="h-4 w-4 shrink-0 text-slate-500" />
+                <div className="min-w-0">
+                  <div className={SETTINGS_ITEM_TITLE_CLASSNAME}>{t("settings.editorBodyLineHeightTitle")}</div>
+                </div>
+              </div>
+              <div className="w-full shrink-0 sm:w-80">
+                <Select
+                  value={String(noteProse.lineHeight)}
+                  onValueChange={(value) => onNoteProseChange({ lineHeight: Number(value) as ResolvedNoteProse["lineHeight"] })}
+                >
+                  <SelectTrigger aria-label={t("settings.editorBodyLineHeightTitle")} className="h-9 bg-card">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {NOTE_PROSE_LINE_HEIGHT_OPTIONS.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>{t(option.labelKey)}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            {[
+              {
+                id: "paragraphSpacing",
+                title: t("settings.editorParagraphSpacingTitle"),
+                icon: Pilcrow,
+                value: String(noteProseStyle.paragraphSpacing),
+                options: NOTE_PROSE_PARAGRAPH_SPACINGS.map((value) => ({ value: String(value), label: `${value}px` })),
+                onChange: (value: string) => writeNoteProseStylePreference({ paragraphSpacing: parseNoteProseParagraphSpacing(Number(value)) ?? 8 }),
+              },
+              {
+                id: "textAlign",
+                title: t("settings.editorTextAlignTitle"),
+                icon: AlignLeft,
+                value: noteProseStyle.textAlign,
+                options: NOTE_PROSE_TEXT_ALIGNS.map((value) => ({ value, label: t(`settings.editorTextAlignOptions.${value}`) })),
+                onChange: (value: string) => writeNoteProseStylePreference({ textAlign: parseNoteProseTextAlign(value) ?? "left" }),
+              },
+              {
+                id: "letterSpacing",
+                title: t("settings.editorLetterSpacingTitle"),
+                icon: MoveHorizontal,
+                value: noteProseStyle.letterSpacing,
+                options: NOTE_PROSE_LETTER_SPACINGS.map((value) => ({ value, label: value === "default" ? t("settings.editorLetterSpacingDefault") : value })),
+                onChange: (value: string) => writeNoteProseStylePreference({ letterSpacing: parseNoteProseLetterSpacing(value) ?? "default" }),
+              },
+            ].map((setting) => {
+              const Icon = setting.icon;
+              return (
+                <div key={setting.id} className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <Icon className="h-4 w-4 shrink-0 text-slate-500" />
+                    <div className={SETTINGS_ITEM_TITLE_CLASSNAME}>{setting.title}</div>
+                  </div>
+                  <div className="w-full shrink-0 sm:w-80">
+                    <Select value={setting.value} onValueChange={setting.onChange}>
+                      <SelectTrigger aria-label={setting.title} className="h-9 bg-card"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        {setting.options.map((option) => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+              );
+            })}
+          </PreferenceSection>
+
+          <PreferenceSection title={t("settings.groups.readingElements")}>
+            <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+              <div className="flex min-w-0 items-center gap-3">
+                <Heading className="h-4 w-4 shrink-0 text-slate-500" />
+                <div className="min-w-0">
+                  <div className={SETTINGS_ITEM_TITLE_CLASSNAME}>{t("settings.editorBodyHeadingStyleTitle")}</div>
+                </div>
+              </div>
+              <div className="w-full shrink-0 sm:w-80">
+                <Select
+                  value={noteProseStyle.headingStyle}
+                  onValueChange={(value) => writeNoteProseStylePreference({ headingStyle: value as NoteProseHeadingStyle })}
+                >
+                  <SelectTrigger aria-label={t("settings.editorBodyHeadingStyleTitle")} className="h-9 bg-card">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {NOTE_PROSE_HEADING_STYLES.map((styleId) => (
+                      <SelectItem key={styleId} value={styleId}>
+                        {t(`settings.editorBodyHeadingStyles.${styleId}`)}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+              <div className="flex min-w-0 items-center gap-3">
+                <Quote className="h-4 w-4 shrink-0 text-slate-500" />
+                <div className="min-w-0">
+                  <div className={SETTINGS_ITEM_TITLE_CLASSNAME}>{t("settings.editorBodyQuoteStyleTitle")}</div>
+                </div>
+              </div>
+              <div className="w-full shrink-0 sm:w-80">
+                <Select
+                  value={noteProseStyle.quoteStyle}
+                  onValueChange={(value) => writeNoteProseStylePreference({ quoteStyle: value as NoteProseQuoteStyle })}
+                >
+                  <SelectTrigger aria-label={t("settings.editorBodyQuoteStyleTitle")} className="h-9 bg-card">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {NOTE_PROSE_QUOTE_STYLES.map((styleId) => (
+                      <SelectItem key={styleId} value={styleId}>
+                        {t(`settings.editorBodyQuoteStyles.${styleId}`)}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+              <div className="flex min-w-0 items-center gap-3">
+                <Highlighter className="h-4 w-4 shrink-0 text-slate-500" />
+                <div className="min-w-0">
+                  <div className={SETTINGS_ITEM_TITLE_CLASSNAME}>{t("settings.editorBodyEmphasisStyleTitle")}</div>
+                </div>
+              </div>
+              <div className="w-full shrink-0 sm:w-80">
+                <Select
+                  value={noteProseStyle.emphasisStyle}
+                  onValueChange={(value) => writeNoteProseStylePreference({ emphasisStyle: value as NoteProseEmphasisStyle })}
+                >
+                  <SelectTrigger aria-label={t("settings.editorBodyEmphasisStyleTitle")} className="h-9 bg-card">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {NOTE_PROSE_EMPHASIS_STYLES.map((styleId) => (
+                      <SelectItem key={styleId} value={styleId}>
+                        {t(`settings.editorBodyEmphasisStyles.${styleId}`)}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+              <div className="flex min-w-0 items-center gap-3">
+                <ChartNoAxesCombined className="h-4 w-4 shrink-0 text-slate-500" />
+                <div className="min-w-0">
+                  <div className={SETTINGS_ITEM_TITLE_CLASSNAME}>{t("settings.mermaidThemeTitle")}</div>
+                </div>
+              </div>
+              <div className="w-full shrink-0 sm:w-80">
+                <Select value={mermaidThemePreference} onValueChange={(value) => setMermaidTheme(value as typeof mermaidThemePreference)}>
+                  <SelectTrigger aria-label={t("settings.mermaidThemeTitle")} className="h-9 bg-card">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {MERMAID_THEME_PREFERENCES.map((theme) => (
+                      <SelectItem key={theme} value={theme}>
+                        {t(`settings.mermaidThemes.${theme}`)}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+          </PreferenceSection>
+        </>
+      ) : null}
+
+      {section === "editing" ? (
+        <PreferenceSection title={t("settings.groups.editing")}>
+          <PicGoSettingsItem />
+          <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+            <div className="flex min-w-0 items-center gap-3">
+              <Image className="h-4 w-4 shrink-0 text-slate-500" />
+              <div className="min-w-0">
+                <div className={SETTINGS_ITEM_TITLE_CLASSNAME}>{t("settings.imageCompressionTitle")}</div>
+              </div>
+            </div>
+            <div className="flex w-full shrink-0 justify-start sm:w-44 sm:justify-end">
+              <Switch
+                checked={imageCompressionEnabled}
+                onCheckedChange={onImageCompressionChange}
+                aria-label={t("settings.imageCompressionAria")}
+              />
             </div>
           </div>
-          <div className="w-full shrink-0 sm:w-80">
-            <Select value={markdownThemePreference} onValueChange={(value) => setMarkdownTheme(value as typeof markdownThemePreference)}>
-              <SelectTrigger aria-label={t("settings.markdownThemeTitle")} className="h-9 bg-white">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {MARKDOWN_THEME_PREFERENCES.map((theme) => (
-                  <SelectItem key={theme} value={theme}>
-                    {t(`settings.markdownThemes.${theme}`)}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        </div>
 
-        <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-          <div className="flex min-w-0 items-start gap-3">
-            <ChartNoAxesCombined className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
-            <div className="min-w-0">
-              <div className="text-sm font-semibold text-slate-900">{t("settings.mermaidThemeTitle")}</div>
-              <div className="mt-0.5 text-xs leading-4 text-slate-500">{t("settings.mermaidThemeDescription")}</div>
+          <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+            <div className="flex min-w-0 items-center gap-3">
+              <SpellCheck className="h-4 w-4 shrink-0 text-slate-500" />
+              <div className="min-w-0">
+                <div className={SETTINGS_ITEM_TITLE_CLASSNAME}>{t("settings.spellcheckTitle")}</div>
+              </div>
+            </div>
+            <div className="flex w-full shrink-0 justify-start sm:w-44 sm:justify-end">
+              <Switch
+                checked={spellcheckEnabled}
+                onCheckedChange={(enabled) => {
+                  writeEditorSpellcheckPreference(enabled);
+                  setSpellcheckEnabled(enabled);
+                }}
+                aria-label={t("settings.spellcheckAria")}
+              />
             </div>
           </div>
-          <div className="w-full shrink-0 sm:w-80">
-            <Select value={mermaidThemePreference} onValueChange={(value) => setMermaidTheme(value as typeof mermaidThemePreference)}>
-              <SelectTrigger aria-label={t("settings.mermaidThemeTitle")} className="h-9 bg-white">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {MERMAID_THEME_PREFERENCES.map((theme) => (
-                  <SelectItem key={theme} value={theme}>
-                    {t(`settings.mermaidThemes.${theme}`)}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        </div>
 
-        <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-          <div className="flex min-w-0 items-start gap-3">
-            <RefreshCw className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
-            <div className="min-w-0">
-              <div className="text-sm font-semibold text-slate-900">{t("settings.syncIntervalTitle")}</div>
-              <div className="mt-0.5 text-xs leading-4 text-slate-500">{t("settings.syncIntervalDescription")}</div>
+          <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+            <div className="flex min-w-0 items-center gap-3">
+              <Sparkles className="h-4 w-4 shrink-0 text-slate-500" />
+              <div className="min-w-0">
+                <div className={SETTINGS_ITEM_TITLE_CLASSNAME}>{t("settings.aiSelectionMenuTitle")}</div>
+              </div>
+            </div>
+            <div className="flex w-full shrink-0 justify-start sm:w-44 sm:justify-end">
+              <Switch
+                checked={aiSelectionMenuEnabled}
+                onCheckedChange={(enabled) => {
+                  writeAiSelectionMenuPreference(enabled);
+                  setAiSelectionMenuEnabled(enabled);
+                }}
+                aria-label={t("settings.aiSelectionMenuAria")}
+              />
             </div>
           </div>
-          <div className="w-full shrink-0 sm:w-44">
-            <Select
-              value={syncIntervalPreference}
-              onValueChange={(value) => {
-                const preference = value as SyncIntervalPreference;
-                writeSyncIntervalPreference(preference);
-                onSyncIntervalChange(
-                  preference === "5m" ? 300_000 : preference === "15m" ? 900_000 : preference === "30m" ? 1_800_000 : preference === "1h" ? 3_600_000 : preference === "2h" ? 7_200_000 : 30_000
-                );
-              }}
-            >
-              <SelectTrigger aria-label={t("settings.syncIntervalTitle")} className="h-9 bg-white">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="30s">{t("settings.syncIntervals.30s")}</SelectItem>
-                <SelectItem value="5m">{t("settings.syncIntervals.5m")}</SelectItem>
-                <SelectItem value="15m">{t("settings.syncIntervals.15m")}</SelectItem>
-                <SelectItem value="30m">{t("settings.syncIntervals.30m")}</SelectItem>
-                <SelectItem value="1h">{t("settings.syncIntervals.1h")}</SelectItem>
-                <SelectItem value="2h">{t("settings.syncIntervals.2h")}</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-        </div>
 
-        <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-          <div className="flex min-w-0 items-start gap-3">
-            <Image className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
-            <div className="min-w-0">
-              <div className="text-sm font-semibold text-slate-900">{t("settings.imageCompressionTitle")}</div>
-              <div className="mt-0.5 text-xs leading-4 text-slate-500">{t("settings.imageCompressionDescription")}</div>
+          {/* Desktop only: mobile editors always open links on a plain tap. */}
+          <div className="hidden min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4 lg:flex">
+            <div className="flex min-w-0 items-center gap-3">
+              <MousePointerClick className="h-4 w-4 shrink-0 text-slate-500" />
+              <div className="min-w-0">
+                <div className={SETTINGS_ITEM_TITLE_CLASSNAME}>{t("settings.linkOpenModifierTitle")}</div>
+              </div>
+            </div>
+            <div className="flex w-full shrink-0 justify-start sm:w-44 sm:justify-end">
+              <Switch
+                checked={linkOpenMode === "modifier"}
+                onCheckedChange={(enabled) => {
+                  const next: EditorLinkOpenMode = enabled ? "modifier" : "click";
+                  writeEditorLinkOpenMode(next);
+                  setLinkOpenMode(next);
+                }}
+                aria-label={t("settings.linkOpenModifierAria")}
+              />
             </div>
           </div>
-          <div className="flex w-full shrink-0 justify-start sm:w-44 sm:justify-end">
-            <Switch
-              checked={imageCompressionEnabled}
-              onCheckedChange={onImageCompressionChange}
-              aria-label={t("settings.imageCompressionAria")}
+        </PreferenceSection>
+      ) : null}
+      <Dialog open={cssDialogOpen} onOpenChange={setCssDialogOpen}>
+        <DialogContent className="flex h-[min(44rem,calc(100dvh-2rem))] max-w-2xl flex-col gap-4 overflow-hidden">
+          <DialogHeader className="shrink-0 pr-8">
+            <DialogTitle>{t("settings.editorBodyCssTitle")}</DialogTitle>
+            <DialogDescription className="leading-5">{t("settings.editorBodyCssDescription")}</DialogDescription>
+          </DialogHeader>
+          <div className="shrink-0 overflow-hidden rounded-md border border-slate-200">
+            <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-3 py-1.5">
+              <span className="text-xs text-slate-500">{t("settings.editorBodyCssPreviewLabel")}</span>
+              <ToggleGroup
+                type="single"
+                value={cssPreviewTheme}
+                onValueChange={(value) => {
+                  if (value === "light" || value === "dark") setCssPreviewTheme(value);
+                }}
+                aria-label={t("settings.editorBodyCssPreviewLabel")}
+                className="rounded-md bg-muted p-0.5"
+              >
+                <ToggleGroupItem value="light" size="sm" className="h-7 rounded px-2.5 text-xs data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-sm">
+                  {t("settings.editorBodyCssPreviewLight")}
+                </ToggleGroupItem>
+                <ToggleGroupItem value="dark" size="sm" className="h-7 rounded px-2.5 text-xs data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-sm">
+                  {t("settings.editorBodyCssPreviewDark")}
+                </ToggleGroupItem>
+              </ToggleGroup>
+            </div>
+            <NoteProseCssPreview
+              css={cssDraft}
+              dark={cssPreviewTheme === "dark"}
+              fontSize={noteProse.fontSize}
+              lineHeight={noteProse.lineHeight}
             />
           </div>
-        </div>
-
-        <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-          <div className="flex min-w-0 items-start gap-3">
-            <FileText className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
-            <div className="min-w-0">
-              <div className="text-sm font-semibold text-slate-900">{t("settings.pdfPreviewDefaultTitle")}</div>
-              <div className="mt-0.5 text-xs leading-4 text-slate-500">{t("settings.pdfPreviewDefaultDescription")}</div>
+          {noteProseCssDropsDeclarations(cssDraft) ? (
+            <p className="shrink-0 text-xs text-amber-700 dark:text-amber-400">{t("settings.editorBodyCssDropped")}</p>
+          ) : null}
+          <div className="relative min-h-0 flex-1">
+            <div className="absolute inset-0">
+              <Suspense fallback={<div role="status" className="min-h-64 p-4 text-sm text-slate-500">{t("workspace.loading.settings")}</div>}>
+                <NoteProseCssEditor
+                  value={cssDraft}
+                  dark={resolvedTheme === "dark"}
+                  ariaLabel={t("settings.editorBodyCssTitle")}
+                  placeholder={t("settings.editorBodyCssPlaceholder")}
+                  onChange={setCssDraft}
+                />
+              </Suspense>
             </div>
           </div>
-          <div className="flex w-full shrink-0 justify-start sm:w-44 sm:justify-end">
-            <Switch
-              checked={pdfPreviewPreference === "expanded"}
-              onCheckedChange={(enabled) => {
-                const nextPreference = enabled ? "expanded" : "collapsed";
-                writePdfPreviewPreference(nextPreference);
-                setPdfPreviewPreference(nextPreference);
-              }}
-              aria-label={t("settings.pdfPreviewDefaultAria")}
-            />
-          </div>
-        </div>
-
-        <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-          <div className="flex min-w-0 items-start gap-3">
-            <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
-            <div className="min-w-0">
-              <div className="text-sm font-semibold text-slate-900">{t("settings.aiSelectionMenuTitle")}</div>
-              <div className="mt-0.5 text-xs leading-4 text-slate-500">{t("settings.aiSelectionMenuDescription")}</div>
-            </div>
-          </div>
-          <div className="flex w-full shrink-0 justify-start sm:w-44 sm:justify-end">
-            <Switch
-              checked={aiSelectionMenuEnabled}
-              onCheckedChange={(enabled) => {
-                writeAiSelectionMenuPreference(enabled);
-                setAiSelectionMenuEnabled(enabled);
-              }}
-              aria-label={t("settings.aiSelectionMenuAria")}
-            />
-          </div>
-        </div>
-
-        <div className="flex min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-          <div className="flex min-w-0 items-start gap-3">
-            <Keyboard className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
-            <div className="min-w-0">
-              <div className="text-sm font-semibold text-slate-900">{t("settings.aiSpaceShortcutTitle")}</div>
-              <div className="mt-0.5 text-xs leading-4 text-slate-500">{t("settings.aiSpaceShortcutDescription")}</div>
-            </div>
-          </div>
-          <div className="flex w-full shrink-0 justify-start sm:w-44 sm:justify-end">
-            <Switch
-              checked={aiSpaceShortcutEnabled}
-              onCheckedChange={(enabled) => {
-                writeAiSpaceShortcutPreference(enabled);
-                setAiSpaceShortcutEnabled(enabled);
-              }}
-              aria-label={t("settings.aiSpaceShortcutAria")}
-            />
-          </div>
-        </div>
-
-        {/* Desktop only: mobile editors always open links on a plain tap. */}
-        <div className="hidden min-h-16 flex-col items-start gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4 lg:flex">
-          <div className="flex min-w-0 items-start gap-3">
-            <MousePointerClick className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
-            <div className="min-w-0">
-              <div className="text-sm font-semibold text-slate-900">{t("settings.linkOpenModifierTitle")}</div>
-              <div className="mt-0.5 text-xs leading-4 text-slate-500">{t("settings.linkOpenModifierDescription")}</div>
-            </div>
-          </div>
-          <div className="flex w-full shrink-0 justify-start sm:w-44 sm:justify-end">
-            <Switch
-              checked={linkOpenMode === "modifier"}
-              onCheckedChange={(enabled) => {
-                const next: EditorLinkOpenMode = enabled ? "modifier" : "click";
-                writeEditorLinkOpenMode(next);
-                setLinkOpenMode(next);
-              }}
-              aria-label={t("settings.linkOpenModifierAria")}
-            />
-          </div>
-        </div>
-
-        <div className="hidden lg:block">
-          <ShortcutSettingsItem
-            shortcutSettings={shortcutSettings}
-            onShortcutSettingsChange={onShortcutSettingsChange}
-          />
-        </div>
-      </CardContent>
-      {!isMobile && editingTheme && (
-        <CustomEditorThemeDialog
-          open={customThemeDialogOpen}
-          theme={editingTheme}
-          onOpenChange={setCustomThemeDialogOpen}
-          onSave={handleSaveTheme}
-          onDelete={handleDeleteTheme}
-          isDefaultTheme={editingTheme.id === "custom-default"}
-        />
-      )}
-    </Card>
+          <p className={cssDraftBytes > MAX_NOTE_PROSE_CSS_BYTES ? "shrink-0 text-xs text-rose-600" : "shrink-0 text-xs text-slate-500"}>
+            {cssDraftBytes} / {MAX_NOTE_PROSE_CSS_BYTES}
+          </p>
+          <DialogFooter className="shrink-0 sm:justify-between">
+            <Button type="button" variant="outline" onClick={resetCssDraft}>
+              {t("settings.editorBodyCssReset")}
+            </Button>
+            <Button type="button" onClick={saveCssDraft} disabled={cssDraftBytes > MAX_NOTE_PROSE_CSS_BYTES}>
+              {t("common.save")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
   );
 };

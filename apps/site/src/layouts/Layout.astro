@@ -1,8 +1,19 @@
 ---
 import { SEO } from "astro-seo";
+import { getImage } from "astro:assets";
+import { getHeroImage } from "@/assets/hero";
 import Footer from "@/components/footer.astro";
 import Navbar from "@/components/navbar/navbar.astro";
-import { getLocalizedPath, getSiteLocale, siteCopy, siteLocaleDataAttribute, siteLocaleStorageKey } from "@/i18n";
+import {
+  getLocalizedPath,
+  getSiteLocale,
+  siteCopy,
+  siteLocaleDataAttribute,
+  siteLocalePrefixes,
+  siteLocales,
+  siteLocaleStorageKey,
+  type SiteLocale,
+} from "@/i18n";
 import "@fontsource-variable/inter/index.css";
 import "@fontsource-variable/bricolage-grotesque";
 import "../styles/global.css";
@@ -21,20 +32,35 @@ export interface Props {
   jsonLd?: Record<string, unknown> | Record<string, unknown>[];
   noindex?: boolean;
   localeRedirect?: boolean;
+  alternateLocales?: readonly SiteLocale[];
 }
 
 const canonicalURL = new URL(Astro.url.pathname, Astro.site).toString();
 const locale = getSiteLocale(Astro.url.pathname);
+const heroProductImage = getHeroImage(locale);
 const copy = siteCopy[locale].layout;
-const zhAlternateURL = new URL(getLocalizedPath("zh-CN", Astro.url.pathname), Astro.site).toString();
-const enAlternateURL = new URL(getLocalizedPath("en-US", Astro.url.pathname), Astro.site).toString();
+const localeAlternateUrls = Object.fromEntries(
+  (Astro.props.alternateLocales ?? siteLocales).map((item) => [
+    item,
+    new URL(getLocalizedPath(item, Astro.url.pathname), Astro.site).toString(),
+  ]),
+);
 
 const defaultDescription = copy.defaultDescription;
+// Build a content-hashed JPEG so crawlers can fetch a fresh branded preview.
+const defaultShareImage = await getImage({
+  src: heroProductImage,
+  width: 1200,
+  height: 630,
+  fit: "contain",
+  format: "jpg",
+  background: "#ffffff",
+});
 
 const {
   title,
   description = defaultDescription,
-  image = "/opengraph.jpg",
+  image = defaultShareImage.src,
   imageAlt = copy.imageAlt,
   openGraphType = "website",
   articlePublishedTime,
@@ -47,29 +73,44 @@ const {
   localeRedirect = true,
 } = Astro.props;
 
-const resolvedImageWithDomain = new URL(image, Astro.site).toString();
+const resolvedImageWithDomain = new URL(
+  image === "/opengraph.jpg" ? defaultShareImage.src : image,
+  Astro.site,
+).toString();
 
 const makeTitle = title
   ? title + " | " + "EdgeEver"
   : copy.defaultTitle;
 
-const faviconVersion = "edgeever-open-cat-20260809";
-const localeRedirectScript = `(() => {
+const faviconVersion = "edgeever-open-cat-green-gradient";
+const localePreferenceScript = `(() => {
   const storageKey = ${JSON.stringify(siteLocaleStorageKey)};
   const localeAttribute = ${JSON.stringify(siteLocaleDataAttribute)};
-  const supportedLocales = ["zh-CN", "en-US"];
+  const supportedLocales = ${JSON.stringify(siteLocales)};
+  const prefixes = ${JSON.stringify(siteLocalePrefixes)};
+  const prefixPattern = /^\\/(zh-tw|en|es|de|fr|ja|pl|ru)(?=\\/|$)/;
   const normalizeLocale = (locale) => {
     if (!locale) return null;
-    const normalized = String(locale).toLowerCase();
+    const normalized = String(locale).trim().replaceAll("_", "-").toLowerCase();
 
-    if (normalized === "zh" || normalized.startsWith("zh-")) {
-      return "zh-CN";
-    }
-
-    if (normalized === "en" || normalized === "en-us" || normalized.startsWith("en-")) {
-      return "en-US";
-    }
-
+    if (
+      normalized === "zh-tw" ||
+      normalized === "zh-hant" ||
+      normalized.startsWith("zh-tw-") ||
+      normalized.startsWith("zh-hant-") ||
+      normalized === "zh-hk" ||
+      normalized.startsWith("zh-hk-") ||
+      normalized === "zh-mo" ||
+      normalized.startsWith("zh-mo-")
+    ) return "zh-TW";
+    if (normalized === "zh" || normalized.startsWith("zh-")) return "zh-CN";
+    if (normalized === "en" || normalized.startsWith("en-")) return "en-US";
+    if (normalized === "es" || normalized.startsWith("es-")) return "es";
+    if (normalized === "de" || normalized.startsWith("de-")) return "de";
+    if (normalized === "fr" || normalized.startsWith("fr-")) return "fr";
+    if (normalized === "ja" || normalized.startsWith("ja-")) return "ja";
+    if (normalized === "pl" || normalized.startsWith("pl-")) return "pl";
+    if (normalized === "ru" || normalized.startsWith("ru-")) return "ru";
     return null;
   };
   const getStoredLocale = () => {
@@ -81,7 +122,6 @@ const localeRedirectScript = `(() => {
   };
   const writeStoredLocale = (locale) => {
     if (!supportedLocales.includes(locale)) return;
-
     try {
       window.localStorage.setItem(storageKey, locale);
     } catch {
@@ -90,36 +130,41 @@ const localeRedirectScript = `(() => {
   };
   const getBrowserLocale = () => {
     const browserLocales = navigator.languages?.length ? navigator.languages : [navigator.language];
+    let sawCandidate = false;
 
     for (const locale of browserLocales) {
+      if (!locale) continue;
+      sawCandidate = true;
       const supported = normalizeLocale(locale);
-
-      if (supported) {
-        return supported;
-      }
+      if (supported) return supported;
     }
 
-    return null;
+    return sawCandidate ? "en-US" : null;
   };
-  const getCurrentLocale = (pathname) => pathname === "/en" || pathname.startsWith("/en/") ? "en-US" : "zh-CN";
-  const isExplicitLocalePath = (pathname) => pathname === "/en" || pathname.startsWith("/en/");
-  const getLocalizedPath = (locale, pathname) => {
+  const getCurrentLocale = (pathname) => {
+    if (pathname === "/zh-tw" || pathname.startsWith("/zh-tw/")) return "zh-TW";
+    if (pathname === "/en" || pathname.startsWith("/en/")) return "en-US";
+    if (pathname === "/es" || pathname.startsWith("/es/")) return "es";
+    if (pathname === "/de" || pathname.startsWith("/de/")) return "de";
+    if (pathname === "/fr" || pathname.startsWith("/fr/")) return "fr";
+    if (pathname === "/ja" || pathname.startsWith("/ja/")) return "ja";
+    if (pathname === "/pl" || pathname.startsWith("/pl/")) return "pl";
+    if (pathname === "/ru" || pathname.startsWith("/ru/")) return "ru";
+    return "zh-CN";
+  };
+  const isExplicitLocalePath = (pathname) => prefixPattern.test(pathname);
+  const stripPrefix = (pathname) => {
     const normalizedPath = pathname.startsWith("/") ? pathname : "/" + pathname;
-
-    if (locale === "zh-CN") {
-      return normalizedPath === "/en" ? "/" : normalizedPath.replace(/^\\/en(?=\\/|$)/, "") || "/";
-    }
-
-    if (normalizedPath === "/") {
-      return "/en/";
-    }
-
-    return normalizedPath.startsWith("/en/") ? normalizedPath : "/en" + normalizedPath;
+    return normalizedPath.replace(prefixPattern, "") || "/";
+  };
+  const getLocalizedPath = (locale, pathname) => {
+    const barePath = stripPrefix(pathname);
+    const prefix = prefixes[locale] || "";
+    if (!prefix) return barePath;
+    return barePath === "/" ? prefix + "/" : prefix + barePath;
   };
   const getDesiredLocale = (pathname) => {
-    if (isExplicitLocalePath(pathname)) {
-      return null;
-    }
+    if (isExplicitLocalePath(pathname)) return null;
 
     const browserLocale = getBrowserLocale();
     const storedLocale = getStoredLocale();
@@ -130,11 +175,13 @@ const localeRedirectScript = `(() => {
 
     return storedLocale ?? browserLocale;
   };
-  const desiredLocale = getDesiredLocale(window.location.pathname);
+  if (${localeRedirect}) {
+    const desiredLocale = getDesiredLocale(window.location.pathname);
 
-  if (desiredLocale && desiredLocale !== getCurrentLocale(window.location.pathname)) {
-    const nextPath = getLocalizedPath(desiredLocale, window.location.pathname);
-    window.location.replace(nextPath + window.location.search + window.location.hash);
+    if (desiredLocale && desiredLocale !== getCurrentLocale(window.location.pathname)) {
+      const nextPath = getLocalizedPath(desiredLocale, window.location.pathname);
+      window.location.replace(nextPath + window.location.search + window.location.hash);
+    }
   }
 
   document.addEventListener("click", (event) => {
@@ -157,12 +204,15 @@ const localeRedirectScript = `(() => {
     <link rel="icon" type="image/svg+xml" href={`/favicon.svg?v=${faviconVersion}`} />
     <link rel="icon" type="image/png" sizes="192x192" href={`/icon-192.png?v=${faviconVersion}`} />
     <link rel="apple-touch-icon" href={`/apple-touch-icon.png?v=${faviconVersion}`} />
-    <link rel="alternate" hreflang="zh-CN" href={zhAlternateURL} />
-    <link rel="alternate" hreflang="en-US" href={enAlternateURL} />
-    <link rel="alternate" hreflang="x-default" href={zhAlternateURL} />
+    {
+      Object.entries(localeAlternateUrls).map(([language, url]) => (
+        <link rel="alternate" hreflang={language} href={url} />
+      ))
+    }
+    <link rel="alternate" hreflang="x-default" href={localeAlternateUrls["zh-CN"] ?? canonicalURL} />
     <meta name="theme-color" content="#f8fafc" />
     <meta name="generator" content={Astro.generator} />
-    {localeRedirect && <script is:inline set:html={localeRedirectScript} />}
+    <script is:inline set:html={localePreferenceScript} />
 
     <!-- <link rel="preload" as="image" href={src} alt="Hero" /> -->
     <SEO
@@ -171,8 +221,7 @@ const localeRedirectScript = `(() => {
       canonical={canonicalURL}
       noindex={noindex}
       twitter={{
-        creator: "@msh01",
-        site: "@edgeever",
+        creator: "@tianma_if",
         card: "summary_large_image",
         title: makeTitle,
         description,
@@ -213,7 +262,7 @@ const localeRedirectScript = `(() => {
     }
   </head>
   <body>
-    <Navbar />
+    <Navbar alternateLocales={Astro.props.alternateLocales} />
     <slot />
     <Footer />
     <style is:global>

@@ -1,10 +1,16 @@
+import { automaticPosterThumbnails } from "./poster-thumbnails.ts";
 import react from "@vitejs/plugin-react";
+import tailwindcss from "@tailwindcss/vite";
+import { resolveDeploymentBuildMetadata } from "@edgeever/shared/deployment-metadata";
+import { POSTER_RENDER_EVENTS_PATH } from "@edgeever/shared/poster-render-events";
 import { execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath, URL } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 import { VitePWA } from "vite-plugin-pwa";
-import { resolveAppVersion, resolveDeploymentMethod, resolveDeploymentTrigger, resolveReleaseTimestamp } from "./build-metadata";
+import { localDevelopmentAuth } from "./local-dev-auth";
+import { publicShareMarkdownDev } from "./share-markdown-dev";
+import { resolveAppVersion, resolveReleaseTimestamp } from "./build-metadata";
 
 const readPackageVersion = () => {
   try {
@@ -87,18 +93,7 @@ const releaseSummary = readReleaseSummary(packageVersion);
 const OPTIONAL_CHUNK_WARNING_LIMIT_KB = 1_700;
 const TARGET_VENDOR_CHUNK_BYTES = 450 * 1024;
 const releaseTimestamp = resolveReleaseTimestamp(process.env.EDGE_EVER_RELEASED_AT) || readLatestReleaseCommitTimestamp();
-const deploymentTrigger = resolveDeploymentTrigger(
-  process.env.EDGE_EVER_DEPLOYMENT_TRIGGER
-    ?? (process.env.WORKERS_CI_COMMIT_SHA ? "main_push" : undefined)
-);
-const deploymentMethod = resolveDeploymentMethod(
-  process.env.EDGE_EVER_DEPLOYMENT_METHOD
-    ?? (process.env.WORKERS_CI_COMMIT_SHA
-      ? "cloudflare_workers_builds"
-      : process.env.GITHUB_ACTIONS
-        ? "github_actions"
-        : undefined)
-);
+const deploymentMetadata = resolveDeploymentBuildMetadata(process.env);
 const isDesktopBuild = process.env.EDGE_EVER_DESKTOP_BUILD === "1";
 const developmentServiceWorkerReset: Plugin = {
   name: "edgeever-development-service-worker-reset",
@@ -132,6 +127,11 @@ self.addEventListener("activate", (event) => {
 
 export default defineConfig({
   root: "apps/web",
+  // Poster creation loads Fabric through a lazy module. Prepare it at startup
+  // so the first poster does not trigger dependency optimization mid-session.
+  optimizeDeps: {
+    include: ["fabric"],
+  },
   // Packaged Electron apps load index.html via file://, so root-absolute
   // asset URLs resolve to the filesystem root and leave a blank window.
   base: isDesktopBuild ? "./" : "/",
@@ -141,20 +141,26 @@ export default defineConfig({
     __EDGEEVER_BUILD_LABEL__: JSON.stringify(buildId === "local" ? "local" : buildId.slice(0, 7)),
     __EDGEEVER_RELEASED_AT__: JSON.stringify(releaseTimestamp),
     __EDGEEVER_RELEASE_SUMMARY__: JSON.stringify(releaseSummary),
-    __EDGEEVER_DEPLOYMENT_TRIGGER__: JSON.stringify(deploymentTrigger),
-    __EDGEEVER_DEPLOYMENT_METHOD__: JSON.stringify(deploymentMethod),
+    __EDGEEVER_DEPLOYMENT_TRIGGER__: JSON.stringify(deploymentMetadata.trigger),
+    __EDGEEVER_DEPLOYMENT_METHOD__: JSON.stringify(deploymentMetadata.method),
     __EDGEEVER_DEVELOPMENT_PROFILE__: JSON.stringify(process.env.EDGE_EVER_DEVELOPMENT_PROFILE ?? ""),
+    __EDGEEVER_DESKTOP_BUILD__: JSON.stringify(isDesktopBuild),
   },
   plugins: [
+    automaticPosterThumbnails(),
+    tailwindcss(),
+    localDevelopmentAuth(),
+    publicShareMarkdownDev(),
     developmentServiceWorkerReset,
     react(),
     VitePWA({
       registerType: "autoUpdate",
+      includeAssets: [],
       includeManifestIcons: false,
       manifest: {
         name: "EdgeEver",
         short_name: "EdgeEver",
-        description: "EdgeEver：基于 Cloudflare 全家桶自托管的开源印象笔记。",
+        description: "EdgeEver：基于 Cloudflare 与 Docker 自托管的现代化开源笔记与 AI 个人知识库。",
         start_url: "/",
         scope: "/",
         display: "standalone",
@@ -182,35 +188,20 @@ export default defineConfig({
         ],
       },
       workbox: {
-        globPatterns: ["**/*.{js,css,html,ico,png,svg,webp,woff2}"],
+        // Install-time precache excludes the app shell. The plugin still
+        // injects the web manifest so the app stays installable; other
+        // caches fill on first use.
+        globPatterns: [],
+        globIgnores: ["**/*"],
         cleanupOutdatedCaches: true,
-        additionalManifestEntries: [
-          {
-            revision: buildId,
-            url: `/index.html?edgeever-offline-shell=${encodeURIComponent(buildId)}`,
-          },
-        ],
-        globIgnores: [
-          "index.html",
-          // Noto Sans SC is used only by the on-demand print entry. Precaching every
-          // CJK unicode-range shard adds ~4.5 MiB to every PWA installation.
-          "**/noto-sans-sc-*.woff2",
-          "**/*beautiful-mermaid*.js",
-          "**/*mermaid.core-*.js",
-          "**/vendor-mermaid-*.js",
-          "**/*Diagram-*.js",
-          "**/vendor-codemirror-*.js",
-          // PDF.js is loaded only when a PDF preview or thumbnail is rendered.
-          // Keep its runtime out of the install-time app-shell precache and cache
-          // it after first use instead.
-          "**/vendor~pdf-*.js",
-        ],
         navigateFallback: null,
         navigationPreload: true,
         runtimeCaching: [
           {
             urlPattern: ({ request, url }) =>
               request.mode === "navigate" &&
+              // Share HTML includes the note. Leave it out of the shared navigation cache.
+              !/^\/(?:share|s)\//.test(url.pathname) &&
               !["/mobile-edit.html", "/note-print.html", "/tiptap-ime-test.html"].includes(url.pathname),
             handler: "NetworkFirst",
             options: {
@@ -218,9 +209,6 @@ export default defineConfig({
               networkTimeoutSeconds: 5,
               cacheableResponse: {
                 statuses: [0, 200],
-              },
-              precacheFallback: {
-                fallbackURL: `/index.html?edgeever-offline-shell=${encodeURIComponent(buildId)}`,
               },
             },
           },
@@ -239,7 +227,18 @@ export default defineConfig({
             },
           },
           {
-            urlPattern: ({ url }) => /\/assets\/(?:.*beautiful-mermaid|vendor-mermaid|.*mermaid\.core|.*Diagram-|vendor-codemirror)/.test(url.pathname),
+            urlPattern: ({ url }) => /\/assets\/i18n-(?:en-US|ja|pl|ru|zh-TW|es|de|fr)-/.test(url.pathname),
+            handler: "CacheFirst",
+            options: {
+              cacheName: "edgeever-optional-locales",
+              expiration: {
+                maxEntries: 8,
+                maxAgeSeconds: 60 * 60 * 24 * 30,
+              },
+            },
+          },
+          {
+            urlPattern: ({ url }) => /\/assets\/(?:.*beautiful-mermaid|vendor-mermaid|.*mermaid\.core|.*Diagram-|vendor-x6|vendor-codemirror)/.test(url.pathname),
             handler: "CacheFirst",
             options: {
               cacheName: "edgeever-optional-diagrams",
@@ -270,11 +269,18 @@ export default defineConfig({
   ],
   resolve: {
     alias: {
+      // Its browser export requires document; the default table also works in Workers.
+      "decode-named-character-reference": fileURLToPath(import.meta.resolve("decode-named-character-reference")),
       "@": fileURLToPath(new URL("./src", import.meta.url)),
     },
   },
+  worker: { format: "es" },
   server: {
     proxy: {
+      [POSTER_RENDER_EVENTS_PATH]: {
+        target: "http://127.0.0.1:8787",
+        ws: true,
+      },
       "/api": {
         target: "http://127.0.0.1:8787",
         changeOrigin: true,
@@ -290,14 +296,14 @@ export default defineConfig({
     emptyOutDir: true,
     // ELK is distributed as one ~1.6 MiB module by beautiful-mermaid. It is
     // loaded only when a diagram is rendered and is excluded from HTML
-    // modulepreload and PWA precache; verify-web-performance.mjs enforces
-    // those constraints for every chunk above Vite's default 500 KiB limit.
+    // modulepreload; verify-web-performance.mjs enforces those constraints
+    // for every chunk above Vite's default 500 KiB limit.
     chunkSizeWarningLimit: OPTIONAL_CHUNK_WARNING_LIMIT_KB,
     modulePreload: isDesktopBuild
       ? false
       : {
           resolveDependencies: (_filename, dependencies) => dependencies.filter((dependency) =>
-            !/(?:vendor-code-highlight|vendor-(?:mermaid|D3|tiptap|prosemirror|floating|codemirror|zod)|vendor-radix(?!-slot)|ui-primitives|ui-button-tooltip)/.test(dependency),
+            !/(?:vendor-code-highlight|vendor-(?:mermaid|D3|tiptap|prosemirror|floating|codemirror|x6|infographic|zod|streamdown)|vendor~(?:wasm|emacs-lisp)-|vendor-radix(?!-slot)|ui-primitives|ui-button-tooltip|i18n-(?:en-US|ja|pl|ru|zh-TW|es|de|fr)-)/.test(dependency),
           ),
         },
     rolldownOptions: {
@@ -315,8 +321,21 @@ export default defineConfig({
           : {}),
       },
       output: {
+        // Preserve initialization order when manual vendor groups form cycles.
+        strictExecutionOrder: true,
         codeSplitting: {
+          // Groups own only matching modules. Recursive ownership lets optional
+          // editors capture shared utilities (clsx, tslib, React hooks), making
+          // a basic button or locale load the whole editor at startup.
+          includeDependenciesRecursively: false,
           groups: [
+            {
+              // Font coverage tables are static data used by image sharing.
+              // Keep them out of the editor component's JavaScript chunk.
+              name: "note-image-font-manifest",
+              test: /[\\/]note-image-font-manifest\.ts$/,
+              priority: 51,
+            },
             {
               name: "vendor-code-highlight",
               test: /node_modules[\\/](?:lowlight|highlight\.js)[\\/]/,
@@ -330,9 +349,68 @@ export default defineConfig({
               // inherit the highlighter as a startup dependency.
             },
             {
+              name: "i18n-en-US",
+              test: /[\\/]i18n[\\/](?:resources[\\/])?en-US\.ts$/,
+              priority: 41,
+            },
+            {
+              name: "i18n-zh-TW",
+              test: /[\\/]i18n[\\/](?:resources[\\/])?zh-TW\.ts$/,
+              priority: 41,
+            },
+            {
+              name: "i18n-ja",
+              test: /[\\/]i18n[\\/](?:resources[\\/])?ja\.ts$/,
+              priority: 41,
+            },
+            {
+              name: "i18n-pl",
+              test: /[\\/]i18n[\\/](?:resources[\\/])?pl\.ts$/,
+              priority: 41,
+            },
+            {
+              name: "i18n-ru",
+              test: /[\\/]i18n[\\/](?:resources[\\/])?ru\.ts$/,
+              priority: 41,
+            },
+            {
+              name: "i18n-es",
+              test: /[\\/]i18n[\\/](?:resources[\\/])?es\.ts$/,
+              priority: 41,
+            },
+            {
+              name: "i18n-de",
+              test: /[\\/]i18n[\\/](?:resources[\\/])?de\.ts$/,
+              priority: 41,
+            },
+            {
+              name: "i18n-fr",
+              test: /[\\/]i18n[\\/](?:resources[\\/])?fr\.ts$/,
+              priority: 41,
+            },
+            {
               name: "vendor-react",
               test: /node_modules[\\/](react|react-dom|scheduler|react-router)[\\/]/,
               priority: 40,
+            },
+            {
+              name: "vendor-x6",
+              test: /node_modules[\\/]@antv[\\/]x6[\\/]/,
+              priority: 39,
+              // X6 initializes registries and plugins through a cyclic module
+              // graph. Size-based splitting can evaluate clipboard storage
+              // before Config is initialized, crashing the lazy diagram editor.
+              // Keep the graph atomic and defer the resulting chunk instead.
+            },
+            {
+              name: "vendor-infographic",
+              test: /node_modules[\\/]@antv[\\/]infographic[\\/]/,
+              priority: 39,
+              // AntV Infographic registers its template and shape catalogs through
+              // internal registries. Size-based splitting across chunks breaks
+              // initialization order, causing registry map lookups (e.g. .set)
+              // to fail on undefined during chunk evaluation. Keep this graph
+              // atomic and leave the resulting chunk off the initial modulepreload.
             },
             {
               name: "vendor-prosemirror",
@@ -343,6 +421,17 @@ export default defineConfig({
               name: "vendor-codemirror",
               test: /[\\/]node_modules[\\/](?:@codemirror|@lezer|@uiw[\\/](?:react-)?codemirror|@uiw[\\/]codemirror-themes|codemirror)[\\/]/,
               priority: 37,
+            },
+            {
+              name: "vendor-streamdown",
+              test: /node_modules[\\/](?:streamdown|@streamdown|micromark|mdast|unist|remark|rehype|vfile|zwitch|longest-streak|character-entities|property-information|space-separated-tokens|comma-separated-tokens|html-void-elements|ccount|devlop|bail|trough|unified)[\\/]/,
+              priority: 35,
+              // Streamdown and the unified/micromark/mdast parser stack rely on
+              // tight cross-module references and top-level initializer functions
+              // (e.g. unist-util-is convert() called at import time by mdast-util-phrasing).
+              // Splitting these modules across chunks via maxSize or entriesAware causes
+              // circular chunk evaluation order issues where convert() is undefined.
+              // Keep the entire Streamdown parsing graph atomic.
             },
             {
               name: "vendor-tiptap-pm",
@@ -378,10 +467,11 @@ export default defineConfig({
               name: "vendor-floating",
               test: /node_modules[\\/](@floating-ui|tippy\.js)[\\/]/,
               priority: 28,
+              entriesAware: true,
             },
             {
               name: "vendor-query",
-              test: /node_modules[\\/]@tanstack[\\/]react-query[\\/]/,
+              test: /node_modules[\\/]@tanstack[\\/](?:react-query|query-core)[\\/]/,
               priority: 25,
             },
             {
@@ -403,6 +493,9 @@ export default defineConfig({
               name: "vendor-icons",
               test: /node_modules[\\/]lucide-react[\\/]/,
               priority: 18,
+              entriesAware: true,
+              // Avoid a request per tiny shared icon while keeping optional icons deferred.
+              entriesAwareMergeThreshold: 8 * 1024,
             },
             {
               name: "vendor-radix-slot",
@@ -415,6 +508,7 @@ export default defineConfig({
               name: "vendor-radix",
               test: /node_modules[\\/](@radix-ui|cmdk|vaul)[\\/]/,
               priority: 15,
+              entriesAware: true,
             },
             {
               name: "vendor-ui-utils",
@@ -455,9 +549,11 @@ export default defineConfig({
               priority: 12,
             },
             {
+              // Shell tooltips must not pull every lazy screen's UI into startup.
               name: "ui-primitives",
               test: /src[\\/]components[\\/]ui[\\/]/,
               priority: 10,
+              entriesAware: true,
             },
             {
               name: "vendor",

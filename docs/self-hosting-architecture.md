@@ -35,8 +35,9 @@ persistent `/data` mount:
 
 ```text
 EdgeEver container
-├── SQLite database       -> /data/edgeever.sqlite
-└── attachment store      -> /data/resources
+├── SQLite database          -> /data/edgeever.sqlite
+├── credential secrets       -> /data/edgeever-secrets.json
+└── attachment store         -> /data/resources
 ```
 
 The self-hosted adapter preserves the existing SQLite schema and
@@ -51,17 +52,23 @@ ambiguous.
 
 ## Compatibility requirements
 
-- Keep `/api/*`, `/mcp`, `/api/openapi.json`, and `/api/health` unchanged.
+- Keep `/api/*`, `/mcp`, `/api/health`, and the `/api/openapi.json` reachability probe unchanged. `/api/openapi.json` is not an API catalog.
 - Keep the current migration files append-only; do not fork the schema for
   Docker.
 - Keep root secrets in environment variables or Docker secrets, never in the
-  image or database. Object-storage secrets use `EDGE_EVER_STORAGE_ENCRYPTION_KEY`.
-  Personal AI model API keys automatically use an AI-specific key derived from
-  the existing instance authentication secret; an optional
-  `EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY` can override it for advanced key rotation.
-  Stored credentials must remain AES-GCM ciphertext.
+  image or database. The self-hosted runtime may persist a copy on `/data`
+  outside SQLite so NAS/GUI upgrades that drop container environment variables
+  keep credential encryption. Cloudflare continues to use Worker secrets only.
+  Object-storage secrets and personal AI model API keys use separate
+  purpose-specific keys derived from the existing instance authentication
+  secret. An optional `EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY` can override the
+  AI credential key for advanced rotation. Stored credentials must remain
+  AES-GCM ciphertext.
 - Make `/data` the only required persistent application path so NAS users can
   back up one volume.
+- Keep the production entry at `scripts/self-hosted-server.js`, and keep
+  `scripts/self-hosted-server.mjs` as an alias for NAS/GUI command overrides
+  saved from v1.62 and earlier.
 - Support `EDGE_EVER_AUTH_USERNAME`, `EDGE_EVER_AUTH_PASSWORD`, and session
   settings without Cloudflare-specific naming assumptions in the container
   entrypoint.
@@ -100,3 +107,7 @@ bun run start:self-hosted
 
 The implementation uses `@aws-sdk/client-s3` and does not load that SDK in the
 Cloudflare Worker entrypoint.
+
+## AI model requests
+
+AI model requests run directly on the client by default, including note generation, conversations, tag suggestions, discoveries, infographics, connection tests, model listing, and extension video summaries. Web clients retry initial browser network/CORS failures through the authenticated instance relay. The relay only accepts model API endpoints belonging to enabled services configured in the current workspace, preserves streaming and cancellation, and never forwards browser cookies. HTTP errors and failures after a response has started do not trigger another model call. Desktop and native mobile clients continue to connect directly; private endpoints must be reachable from those devices. Browser fallback requires the instance to reach the model endpoint. Legacy generation endpoints still require a client update; the relay reuses client-side AI orchestration instead of duplicating it on the backend.

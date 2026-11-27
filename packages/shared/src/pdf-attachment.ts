@@ -1,15 +1,20 @@
 import { mergeAttributes, Node } from "@tiptap/core";
 import type { TiptapDoc, TiptapMark, TiptapNode, TiptapTextNode } from "./content";
+import { getAttachmentFilenameFromLabel, resourceLinkToMarkdown } from "./resource-links";
+import { normalizeAttachmentByteSize } from "./attachment-metadata";
+import { decodeString } from "micromark-util-decode-string";
 
 export const PDF_ATTACHMENT_NODE_TYPE = "edgeeverPdfAttachment" as const;
+export const PDF_DISPLAY_MODES = ["compact", "inline"] as const;
+export type PdfDisplayMode = (typeof PDF_DISPLAY_MODES)[number];
 
-const PDF_LINK_PATTERN = /^\[([^\]]+)\]\(([^\s)]+)(?:\s+"[^"]*")?\)/;
+export const resolvePdfDisplayMode = (value: unknown): PdfDisplayMode =>
+  value === "inline" ? "inline" : "compact";
+
+const PDF_LINK_PATTERN = /^\[((?:\\.|[^[\]\\])+)\]\(([^\s)]+)(?:\s+"[^"]*")?\)/;
 
 export const isPdfAttachment = (mimeType: string | null | undefined, filename: string | null | undefined) =>
   mimeType?.toLowerCase() === "application/pdf" || filename?.trim().toLowerCase().endsWith(".pdf") === true;
-
-const escapeMarkdownLabel = (value: string) =>
-  value.replace(/\\/g, "\\\\").replace(/\[/g, "\\[").replace(/\]/g, "\\]");
 
 export const PdfAttachment = Node.create({
   name: PDF_ATTACHMENT_NODE_TYPE,
@@ -31,6 +36,31 @@ export const PdfAttachment = Node.create({
         parseHTML: (element) => element.getAttribute("data-pdf-label") || "PDF",
         renderHTML: (attributes) => ({ "data-pdf-label": attributes.label || "PDF" }),
       },
+      filename: {
+        default: "",
+        parseHTML: (element) => element.getAttribute("data-pdf-name") || "",
+        renderHTML: (attributes) => ({ "data-pdf-name": attributes.filename || "" }),
+      },
+      mimeType: {
+        default: "application/pdf",
+        parseHTML: (element) => element.getAttribute("data-pdf-mime-type") || "application/pdf",
+        renderHTML: (attributes) => ({ "data-pdf-mime-type": attributes.mimeType || "application/pdf" }),
+      },
+      byteSize: {
+        default: null,
+        parseHTML: (element) => normalizeAttachmentByteSize(element.getAttribute("data-pdf-byte-size")),
+        renderHTML: (attributes) => {
+          const byteSize = normalizeAttachmentByteSize(attributes.byteSize);
+          return byteSize === null ? {} : { "data-pdf-byte-size": String(byteSize) };
+        },
+      },
+      displayMode: {
+        default: "compact",
+        parseHTML: (element) => resolvePdfDisplayMode(element.getAttribute("data-pdf-display-mode")),
+        renderHTML: (attributes) => ({
+          "data-pdf-display-mode": resolvePdfDisplayMode(attributes.displayMode),
+        }),
+      },
     };
   },
 
@@ -50,10 +80,17 @@ export const PdfAttachment = Node.create({
 
   parseMarkdown: (token) => ({
     type: PDF_ATTACHMENT_NODE_TYPE,
-    attrs: { url: token.url || "", label: token.label || "PDF" },
+    attrs: {
+      url: token.url || "",
+      label: token.label || "PDF",
+      filename: getAttachmentFilenameFromLabel(token.label || "PDF"),
+      mimeType: "application/pdf",
+      byteSize: null,
+      displayMode: "compact",
+    },
   }),
 
-  renderMarkdown: (node) => `[${escapeMarkdownLabel(String(node.attrs?.label || "PDF"))}](${String(node.attrs?.url || "")})`,
+  renderMarkdown: (node) => resourceLinkToMarkdown(String(node.attrs?.label || "PDF"), String(node.attrs?.url || "")),
 
   markdownTokenizer: {
     name: PDF_ATTACHMENT_NODE_TYPE,
@@ -64,13 +101,15 @@ export const PdfAttachment = Node.create({
     },
     tokenize(source: string) {
       const match = PDF_LINK_PATTERN.exec(source);
-      if (!match || !isPdfAttachment(null, match[1]) && !isPdfAttachment(null, match[2])) {
+      if (!match) return undefined;
+      const label = decodeString(match[1]);
+      if (!isPdfAttachment(null, label) && !isPdfAttachment(null, match[2])) {
         return undefined;
       }
       return {
         type: PDF_ATTACHMENT_NODE_TYPE,
         raw: match[0],
-        label: match[1],
+        label,
         url: match[2],
       };
     },
@@ -79,6 +118,16 @@ export const PdfAttachment = Node.create({
 
 const getLinkMark = (node: TiptapTextNode): TiptapMark | undefined =>
   node.marks?.find((mark) => mark.type === "link" && typeof mark.attrs?.href === "string");
+
+const getLinkAttachmentAttrs = (link: TiptapMark | undefined, label: string) => ({
+  filename: typeof link?.attrs?.attachmentFilename === "string"
+    ? link.attrs.attachmentFilename
+    : getAttachmentFilenameFromLabel(label),
+  mimeType: typeof link?.attrs?.attachmentMimeType === "string"
+    ? link.attrs.attachmentMimeType
+    : "application/pdf",
+  byteSize: normalizeAttachmentByteSize(link?.attrs?.attachmentByteSize),
+});
 
 /** Upgrade legacy standalone PDF link paragraphs without changing their Markdown representation. */
 export const upgradeStandalonePdfLinks = (doc: TiptapDoc): TiptapDoc => {
@@ -95,7 +144,12 @@ export const upgradeStandalonePdfLinks = (doc: TiptapDoc): TiptapDoc => {
             ...node,
             content: [{
               type: PDF_ATTACHMENT_NODE_TYPE,
-              attrs: { url: href, label: child.text },
+              attrs: {
+                url: href,
+                label: child.text,
+                ...getLinkAttachmentAttrs(link, child.text),
+                displayMode: "compact",
+              },
             }],
           };
         }

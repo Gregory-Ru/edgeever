@@ -1,0 +1,213 @@
+import { describe, expect, test } from "bun:test";
+import { Base64 } from "js-base64";
+import { markdownToDoc } from "./content.ts";
+import {
+  addTableField,
+  addTableRecord,
+  applyTableView,
+  createDefaultTableDocument,
+  listTableAttachmentResourceIds,
+  tableAttachmentUrl,
+  hasTableDocumentMarker,
+  parseTableDocument,
+  parseTableDocumentMetadata,
+  removeTableField,
+  replaceTableView,
+  serializeTableDocument,
+  stripTableDocumentMarker,
+  tableDocumentToCsv,
+  tableFallbackMarkdown,
+  updateTableCell,
+  updateTableField,
+  getTableSummary,
+  getTableViews,
+  saveTableViews,
+} from "./table.ts";
+
+describe("structured table documents", () => {
+  test("round-trips fields, records, filters, and sort through the markdown envelope", () => {
+    const seeded = createDefaultTableDocument();
+    const withView = replaceTableView(updateTableCell(seeded, "rec_sample", "fld_name", "阅读清单"), {
+      filters: [{ fieldId: "fld_status", operator: "eq", value: "未开始" }],
+      sort: { fieldId: "fld_name", direction: "asc" },
+    });
+    const markdown = serializeTableDocument(withView);
+    expect(hasTableDocumentMarker(markdown)).toBe(true);
+    expect(stripTableDocumentMarker(markdown)).toBe(tableFallbackMarkdown(withView));
+    expect(parseTableDocument(markdown)).toEqual(withView);
+    expect(markdownToDoc(tableFallbackMarkdown(withView)).content?.some((node) => node.type === "table")).toBe(true);
+    expect(JSON.stringify(markdownToDoc(stripTableDocumentMarker(markdown)))).not.toContain("edgeever-table-v1");
+  });
+
+  test("rejects a broken envelope without dropping the readable table", () => {
+    const markdown = `${tableFallbackMarkdown(createDefaultTableDocument())}\n\n<!-- edgeever-table-v1:not-json -->`;
+    expect(parseTableDocument(markdown)).toBeNull();
+    expect(hasTableDocumentMarker(markdown)).toBe(true);
+    expect(stripTableDocumentMarker(markdown)).toContain("| 名称 |");
+    expect(getTableSummary(markdown)).toEqual({ structuredTable: false });
+  });
+
+  test("filters, sorts, and keeps an ordinary markdown table untouched", () => {
+    let document = createDefaultTableDocument();
+    document = addTableRecord(document, "rec_next");
+    document = updateTableCell(document, "rec_next", "fld_name", "已完成的书");
+    document = updateTableCell(document, "rec_next", "fld_status", "完成");
+    document = updateTableCell(document, "rec_next", "fld_date", "2026-09-01");
+    document = replaceTableView(document, {
+      filters: [{ fieldId: "fld_name", operator: "contains", value: "书" }],
+      sort: { fieldId: "fld_date", direction: "desc" },
+    });
+    expect(applyTableView(document).map((record) => record.id)).toEqual(["rec_next"]);
+    expect(parseTableDocument("| 名称 |\n| --- |\n| 普通表格 |")).toBeNull();
+  });
+
+  test("coerces cells when a field type changes and refuses to remove the last field", () => {
+    const document = updateTableField(createDefaultTableDocument(), "fld_name", { type: "number" });
+    expect(document.records[0]?.cells.fld_name).toBeNull();
+    const onlyName = removeTableField(removeTableField(document, "fld_status"), "fld_date");
+    expect(removeTableField(onlyName, "fld_name").fields.map((field) => field.id)).toEqual(["fld_name"]);
+  });
+
+  test("exports csv for the rows currently in view and escapes commas", () => {
+    const document = updateTableCell(createDefaultTableDocument(), "rec_sample", "fld_name", "甲,乙");
+    expect(tableDocumentToCsv(document)).toContain('"甲,乙"');
+    expect(tableDocumentToCsv(document).charCodeAt(0)).toBe(0xfeff);
+  });
+
+  test("summarizes a table note for the memo list", () => {
+    expect(getTableSummary(serializeTableDocument(createDefaultTableDocument()))).toEqual({
+      structuredTable: true,
+      tablePreview: { fieldCount: 3, recordCount: 1, fieldNames: ["名称", "状态", "日期"] },
+    });
+  });
+
+  test("adds a field onto every existing record", () => {
+    const document = addTableField(createDefaultTableDocument(), { id: "fld_url", name: "链接", type: "url" });
+    expect(document.records[0]?.cells.fld_url).toBe("");
+    expect(document.fields.at(-1)?.name).toBe("链接");
+  });
+
+  test("stores attachment references and writes filename links into the readable table", () => {
+    const files = [
+      { resourceId: "res_brief", filename: "brief.pdf", mimeType: "application/pdf", byteSize: 12 },
+      { resourceId: "res_shot", filename: "shot.png", mimeType: "image/png", byteSize: 34 },
+    ];
+    let document = addTableField(createDefaultTableDocument(), { id: "fld_files", name: "附件", type: "attachment" });
+    document = updateTableCell(document, "rec_sample", "fld_files", files);
+    expect(document.records[0]?.cells.fld_files).toEqual(files);
+    expect(listTableAttachmentResourceIds(document)).toEqual(new Set(["res_brief", "res_shot"]));
+    const markdown = tableFallbackMarkdown(document);
+    expect(markdown).toContain(`[brief.pdf](${tableAttachmentUrl("res_brief")})`);
+    expect(markdown).toContain(`[shot.png](${tableAttachmentUrl("res_shot")})`);
+    expect(parseTableDocument(serializeTableDocument(document))?.records[0]?.cells.fld_files).toEqual(files);
+    expect(tableDocumentToCsv(document)).toContain("brief.pdf; shot.png");
+    const filled = replaceTableView(document, { filters: [{ fieldId: "fld_files", operator: "notEmpty" }], sort: null });
+    expect(applyTableView(filled)).toHaveLength(1);
+    const empty = updateTableCell(document, "rec_sample", "fld_files", []);
+    expect(applyTableView(replaceTableView(empty, { filters: [{ fieldId: "fld_files", operator: "empty" }], sort: null }))).toHaveLength(1);
+  });
+
+  test("keeps ten unique attachments and turns a removed attachment field back into text", () => {
+    const files = Array.from({ length: 12 }, (_, index) => ({
+      resourceId: `res_${index}`,
+      filename: `file-${index}.txt`,
+      mimeType: "text/plain",
+      byteSize: index,
+    }));
+    files.push({ resourceId: "res_0", filename: "duplicate.txt", mimeType: "text/plain", byteSize: 1 });
+    let document = addTableField(createDefaultTableDocument(), { id: "fld_files", name: "附件", type: "attachment" });
+    document = updateTableCell(document, "rec_sample", "fld_files", files);
+    expect(document.records[0]?.cells.fld_files).toHaveLength(10);
+    document = updateTableField(document, "fld_files", { type: "text" });
+    expect(document.records[0]?.cells.fld_files).toContain("file-0.txt");
+    expect(listTableAttachmentResourceIds(document).size).toBe(0);
+  });
+});
+
+
+describe("named table views", () => {
+  test("an existing v1 view keeps its matches and select sort order after upgrading", () => {
+    let old = createDefaultTableDocument();
+    old = updateTableField(old, "fld_status", { options: ["Zulu active", "Alpha active", "Other"] });
+    old = updateTableCell(old, "rec_sample", "fld_status", "Zulu active");
+    old = updateTableCell(addTableRecord(old, "rec_a"), "rec_a", "fld_status", "Alpha active");
+    old = updateTableCell(addTableRecord(old, "rec_hidden"), "rec_hidden", "fld_status", "Other");
+    old = replaceTableView(old, {
+      // V1 select fields supported textual filters and lexicographic order.
+      filters: [{ fieldId: "fld_status", operator: "contains", value: "ACTIVE" }],
+      sort: { fieldId: "fld_status", direction: "asc" },
+    });
+    expect(applyTableView(old).map((r) => r.id)).toEqual(["rec_a", "rec_sample"]);
+    const [initial] = getTableViews(parseTableDocument(serializeTableDocument(old)));
+    expect(saveTableViews(old, [initial])).toEqual(old);
+    const changedLegacy = saveTableViews(old, [{ ...initial,
+      filters: [{ fieldId: "fld_name", operator: "eq", value: "示例记录" }],
+    }]);
+    expect(changedLegacy.schemaVersion).toBe(1);
+    expect(applyTableView(changedLegacy).map((r) => r.id)).toEqual(["rec_sample"]);
+    const next = saveTableViews(old, [initial, { id: "custom", name: "New", match: "all", filters: [],
+      sorts: [{ fieldId: "fld_status", direction: "asc" }] }]);
+    const decoded = parseTableDocument(serializeTableDocument(next));
+    expect(decoded.schemaVersion).toBe(2);
+    expect(applyTableView(decoded).map((r) => r.id)).toEqual(applyTableView(old).map((r) => r.id));
+    expect(applyTableView(decoded, decoded.records, decoded.views[1]).map((r) => r.id).slice(0, 2))
+      .toEqual(["rec_sample", "rec_a"]);
+  });
+
+  test("evaluates relative dates, numeric comparisons, boolean values and secondary sorts without changing the source", () => {
+    let document = addTableField(createDefaultTableDocument(), { id: "fld_priority", name: "Priority", type: "number" });
+    document = addTableField(document, { id: "fld_done", name: "Done", type: "checkbox" });
+    for (const [id, priority, date, done] of [
+      ["rec_sample", 10, "2026-11-08", false], ["rec_early", 10, "2026-11-02", false],
+      ["rec_next", 99, "2026-11-09", false], ["rec_complete", 20, "2026-11-06", true],
+      ["rec_empty", null, "2026-11-06", false], ["rec_tie", 10, "2026-11-02", false],
+    ]) {
+      document = addTableRecord(document, id);
+      for (const [field, value] of Object.entries({ fld_priority: priority, fld_date: date, fld_done: done })) {
+        document = updateTableCell(document, id, field, value);
+      }
+    }
+    const view = { id: "week", name: "This week", match: "all", filters: [
+      { fieldId: "fld_date", operator: "thisWeek" }, { fieldId: "fld_done", operator: "eq", value: false },
+      { fieldId: "fld_priority", operator: "gte", value: 10 },
+    ], sorts: [{ fieldId: "fld_priority", direction: "desc" }, { fieldId: "fld_date", direction: "asc" }] };
+    const current = saveTableViews(document, [...getTableViews(document), view]);
+    const week = new Date(2026, 10, 6, 12);
+    expect(applyTableView(current, current.records, current.views[1], week).map((r) => r.id))
+      .toEqual(["rec_early", "rec_tie", "rec_sample"]);
+    expect(applyTableView(current, current.records, { ...current.views[1], match: "any" }, week)).toHaveLength(6);
+    expect(current.records.map((r) => r.id)).toEqual(document.records.map((r) => r.id));
+    const changed = updateTableField(current, "fld_priority", { type: "text" });
+    expect(changed.views[1].filters.map((rule) => rule.fieldId)).toEqual(["fld_date", "fld_done"]);
+    expect(removeTableField(changed, "fld_date").views[1].sorts.map((rule) => rule.fieldId)).toEqual(["fld_priority"]);
+  });
+});
+
+test("legacy and named table metadata matches full parsing without changing marker bytes", () => {
+  const legacy = updateTableCell(createDefaultTableDocument(), "rec_sample", "fld_name", "旧表 🧭\r text");
+  const named = saveTableViews(legacy, [getTableViews(legacy)[0], { id: "other", name: "Other", match: "all", filters: [], sorts: [] }]);
+  for (const table of [legacy, named]) {
+    const raw = JSON.stringify(table);
+    const encoded = Base64.encodeURI(raw);
+    const markdown = serializeTableDocument(table);
+    expect(markdown.endsWith("<!-- edgeever-table-v1:" + encoded + " -->")).toBe(true);
+    const wrapped = markdown.replace(encoded, encoded.slice(0, 35) + "\n  " + encoded.slice(35));
+    expect(parseTableDocument(wrapped)).toEqual(table);
+    expect(parseTableDocumentMetadata(wrapped)).toEqual({ fields: table.fields, recordCount: table.records.length });
+  }
+});
+
+test("metadata rejects markers the full parser cannot read", () => {
+  const legacy = createDefaultTableDocument();
+  const marker = (raw) => "<!-- edgeever-table-v1:" + Base64.encodeURI(raw) + " -->";
+  const bad = [
+    JSON.stringify({ ...legacy, records: [legacy.records[0], legacy.records[0]] }),
+    JSON.stringify({ ...legacy, records: [{ id: "bad", cells: { fld_name: { toString: 42 } } }] }).replace('"toString"', '"toStr\\u0069ng"'),
+    JSON.stringify({ ...legacy, schemaVersion: 2, views: [] }),
+    "\uFEFF" + JSON.stringify(legacy),
+  ];
+  for (const raw of bad) {
+    expect(parseTableDocument(marker(raw))).toBeNull();
+    expect(parseTableDocumentMetadata(marker(raw))).toBeNull();
+  }
+});

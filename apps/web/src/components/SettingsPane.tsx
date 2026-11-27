@@ -1,9 +1,15 @@
 import {
+  AudioLines,
+  BookOpenText,
+  PenLine,
   ChevronLeft,
   ChevronRight,
-  Database,
+  DatabaseBackup,
   Info,
+  Keyboard,
+  KeyRound,
   LayoutTemplate,
+  Share2,
   Shield,
   SlidersHorizontal,
   Sparkles,
@@ -11,35 +17,51 @@ import {
   Users,
   Wrench,
 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { lazy, Suspense, useState, useSyncExternalStore, type ReactNode } from "react";
+import { isDesktopViewport } from "@/lib/workspace-shell";
 import { useTranslation } from "react-i18next";
+import { useSearchParams } from "react-router";
 import * as m from "motion/react-m";
-import { SystemInfoDialog } from "@/components/SystemInfoDialog";
 import { Button } from "@/components/ui/button";
-import type { EditorContentAlignment, ShortcutSettings } from "@/lib/app-helpers";
-import { WORKSPACE_PAGE_TITLE_CLASSNAME } from "@/lib/workspace-ui";
+
+import type { ShortcutSettings } from "@/lib/app-helpers";
+import type { NoteProsePatch, ResolvedNoteProse } from "@edgeever/shared";
+import { BETA_BADGE_CLASSNAME, WORKSPACE_PAGE_TITLE_CLASSNAME } from "@/lib/workspace-ui";
 import { cn } from "@/lib/utils";
-import { AdvancedPlayCard } from "./settings/AdvancedPlayCard";
-import { AccountInfoCard } from "./settings/AccountInfoCard";
-import { DataExportCard } from "./settings/DataExportCard";
-import { DesktopLocalDataCard } from "./settings/DesktopLocalDataCard";
-import { LoginDevicesCard } from "./settings/LoginDevicesCard";
-import { EvernoteImportGuideCard } from "./settings/EvernoteImportGuideCard";
+import type { NoteImportController } from "@/lib/note-import/controller";
 import { FeedbackLink } from "./settings/FeedbackLink";
-import { McpConfigCard } from "./settings/McpConfigCard";
 import { PreferenceCard } from "./settings/PreferenceCard";
-import { PasswordCard } from "./settings/PasswordCard";
-import { UserManagementCard } from "./settings/UserManagementCard";
-import { ObjectStorageCard } from "./settings/ObjectStorageCard";
-import { AiModelCard } from "./settings/AiModelCard";
-import { AiPromptsCard } from "./settings/AiPromptsCard";
-import { AiTagSuggestionPromptCard } from "./settings/AiTagSuggestionPromptCard";
 import { ThemeToggle } from "./ThemeToggle";
 import type { AuthUser } from "@edgeever/shared";
 import { contentEnterMotion } from "@/lib/motion";
-import type { EdgeEverPluginHost } from "@/lib/plugins/plugin-host";
-import { PluginToolbarMenu } from "./plugins/PluginToolbarMenu";
 import { useDeployedUpdateNotice } from "@/hooks/useDeployedUpdateNotice";
+import { ExecutionCenterButton } from "@/components/execution/ExecutionCenterButton";
+
+// Keep optional settings dependencies off the personal-center entry path.
+const AccountInfoCard = lazy(() => import("./settings/AccountInfoCard").then((module) => ({ default: module.AccountInfoCard })));
+const DesktopScheduledBackupCard = lazy(() => import("./settings/DesktopScheduledBackupCard").then((module) => ({ default: module.DesktopScheduledBackupCard })));
+const DataExportCard = lazy(() => import("./settings/DataExportCard").then((module) => ({ default: module.DataExportCard })));
+const DesktopLocalDataCard = lazy(() => import("./settings/DesktopLocalDataCard").then((module) => ({ default: module.DesktopLocalDataCard })));
+const LoginDevicesCard = lazy(() => import("./settings/LoginDevicesCard").then((module) => ({ default: module.LoginDevicesCard })));
+const ShareManagementCard = lazy(() => import("./settings/ShareManagementCard").then((module) => ({ default: module.ShareManagementCard })));
+const ThirdPartyImportCard = lazy(() => import("./settings/ThirdPartyImportCard").then((module) => ({ default: module.ThirdPartyImportCard })));
+const SystemInfoPanel = lazy(() => import("./settings/SystemInfoPanel").then((module) => ({ default: module.SystemInfoPanel })));
+const McpConfigCard = lazy(() => import("./settings/McpConfigCard").then((module) => ({ default: module.McpConfigCard })));
+const AiSpaceShortcutSettingsItem = lazy(() => import("./settings/AiSpaceShortcutSettingsItem").then((module) => ({ default: module.AiSpaceShortcutSettingsItem })));
+const ShortcutSettingsItem = lazy(() => import("./settings/ShortcutSettingsItem").then((module) => ({ default: module.ShortcutSettingsItem })));
+const PasswordCard = lazy(() => import("./settings/PasswordCard").then((module) => ({ default: module.PasswordCard })));
+const TwoFactorCard = lazy(() => import("./settings/TwoFactorCard").then((module) => ({ default: module.TwoFactorCard })));
+const UserManagementCard = lazy(() => import("./settings/UserManagementCard").then((module) => ({ default: module.UserManagementCard })));
+const ObjectStorageCard = lazy(() => import("./settings/ObjectStorageCard").then((module) => ({ default: module.ObjectStorageCard })));
+const AiModelCard = lazy(() => import("./settings/AiModelCard").then((module) => ({ default: module.AiModelCard })));
+const SpeechTranscriptionCard = lazy(() => import("./settings/SpeechTranscriptionCard").then((module) => ({ default: module.SpeechTranscriptionCard })));
+const DesktopAcpAgentCard = lazy(() => import("./settings/DesktopAcpAgentCard").then((module) => ({ default: module.DesktopAcpAgentCard })));
+
+const subscribeViewport = (callback: () => void) => {
+  const media = window.matchMedia("(min-width: 1024px)");
+  media.addEventListener("change", callback);
+  return () => media.removeEventListener("change", callback);
+};
 
 interface SettingsPaneProps {
   onClose: () => void;
@@ -47,12 +69,10 @@ interface SettingsPaneProps {
   onOpenAiPrompts: () => void;
   imageCompressionEnabled: boolean;
   onImageCompressionChange: (enabled: boolean) => void;
-  syncIntervalMs: number | null;
-  onSyncIntervalChange: (intervalMs: number | null) => void;
   shortcutSettings: ShortcutSettings;
   onShortcutSettingsChange: (settings: ShortcutSettings) => void;
-  editorContentAlignment: EditorContentAlignment;
-  onEditorContentAlignmentChange: (alignment: EditorContentAlignment) => void;
+  noteProse: ResolvedNoteProse;
+  onNoteProseChange: (patch: NoteProsePatch) => void;
   onLogout: () => void;
   isLoggingOut: boolean;
   authRequired: boolean;
@@ -60,28 +80,31 @@ interface SettingsPaneProps {
   isOwner: boolean;
   user: AuthUser | null;
   refreshWorkspaceAfterImport: () => Promise<void>;
-  pluginHost: EdgeEverPluginHost;
-  onOpenPluginMarketplace: () => void;
+  noteImport: NoteImportController;
+  defaultImportNotebookId: string | null;
+  onOpenExecutionCenter: () => void;
+  onOpenMemo: (memoId: string, notebookId: string) => void;
 }
 
 // Slate and brand color variables already switch values with the root theme.
-// Keep this pane on the base utilities so dark variants do not invert them twice.
 const SettingsGroup = ({ children }: { children: ReactNode }) => (
-  <div className="min-w-0 divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white [&>*]:rounded-none [&>*]:border-0 [&>*]:bg-transparent">
+  <div className="min-w-0 divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-card [&>*]:rounded-none [&>*]:border-0 [&>*]:bg-transparent">
     {children}
   </div>
 );
 
-type TabKey = "general" | "users" | "data" | "ai" | "advanced" | "account";
+const SettingsLoadingFallback = () => {
+  const { t } = useTranslation();
+  return <div role="status" className="p-6 text-sm text-slate-500">{t("workspace.loading.settings")}</div>;
+};
+
+type TabKey = "general" | "reading" | "editing" | "shortcuts" | "users" | "data" | "ai" | "mcp" | "speech" | "sharing" | "advanced" | "account" | "system";
 
 interface TabItem {
   key: TabKey;
   label: string;
+  badge?: string;
   icon: React.ComponentType<{ className?: string }>;
-  colorClass: string;
-  bgColorClass: string;
-  hoverColorClass: string;
-  iconColorClass: string;
 }
 
 export const SettingsPane = ({
@@ -90,12 +113,10 @@ export const SettingsPane = ({
   onOpenAiPrompts,
   imageCompressionEnabled,
   onImageCompressionChange,
-  syncIntervalMs,
-  onSyncIntervalChange,
   shortcutSettings,
   onShortcutSettingsChange,
-  editorContentAlignment,
-  onEditorContentAlignmentChange,
+  noteProse,
+  onNoteProseChange,
   onLogout,
   isLoggingOut,
   authRequired,
@@ -103,43 +124,64 @@ export const SettingsPane = ({
   isOwner,
   user,
   refreshWorkspaceAfterImport,
-  pluginHost,
-  onOpenPluginMarketplace,
+  noteImport,
+  defaultImportNotebookId,
+  onOpenExecutionCenter,
+  onOpenMemo,
 }: SettingsPaneProps) => {
   const { t } = useTranslation();
-  const [activeTab, setActiveTab] = useState<TabKey>("general");
-  const [activeMobileTab, setActiveMobileTab] = useState<TabKey | null>(null);
-  const [systemInfoOpen, setSystemInfoOpen] = useState(false);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedTab = searchParams.get("tab");
+  const selectTab = (tab: TabKey | null) => setSearchParams(tab ? { tab } : {}, { replace: true });
   const { unseen: deployedUpdateUnseen } = useDeployedUpdateNotice();
   const canClearLocalData = Boolean(window.edgeeverDesktop?.canClearLocalData);
+  const [devShowWebExport, setDevShowWebExport] = useState(false);
 
   const tabItems: TabItem[] = [
     {
       key: "general",
       label: t("settings.tabs.general"),
       icon: SlidersHorizontal,
-      colorClass: "text-emerald-700",
-      bgColorClass: "bg-emerald-50/80",
-      hoverColorClass: "hover:bg-emerald-50/40",
-      iconColorClass: "text-emerald-600",
+    },
+    {
+      key: "reading",
+      label: t("settings.tabs.reading"),
+      icon: BookOpenText,
+    },
+    {
+      key: "editing",
+      label: t("settings.tabs.editing"),
+      icon: PenLine,
+    },
+    {
+      key: "shortcuts",
+      label: t("settings.tabs.shortcuts"),
+      icon: Keyboard,
     },
     {
       key: "ai",
       label: t("settings.tabs.ai"),
       icon: Sparkles,
-      colorClass: "text-emerald-700",
-      bgColorClass: "bg-emerald-50/80",
-      hoverColorClass: "hover:bg-emerald-50/40",
-      iconColorClass: "text-emerald-600",
+    },
+    {
+      key: "mcp",
+      label: t("settings.tabs.mcp"),
+      icon: KeyRound,
+    },
+    {
+      key: "speech",
+      label: t("settings.tabs.speech"),
+      icon: AudioLines,
     },
     {
       key: "data",
       label: t("settings.tabs.data"),
-      icon: Database,
-      colorClass: "text-emerald-700",
-      bgColorClass: "bg-emerald-50/80",
-      hoverColorClass: "hover:bg-emerald-50/40",
-      iconColorClass: "text-emerald-600",
+      icon: DatabaseBackup,
+    },
+    {
+      key: "sharing",
+      label: t("sharing.managementTitle"),
+      icon: Share2,
     },
     ...(isOwner
       ? [
@@ -147,36 +189,39 @@ export const SettingsPane = ({
             key: "users" as const,
             label: t("users.title"),
             icon: Users,
-            colorClass: "text-emerald-700",
-            bgColorClass: "bg-emerald-50/80",
-            hoverColorClass: "hover:bg-emerald-50/40",
-            iconColorClass: "text-emerald-600",
+          },
+        ]
+      : []),
+    ...(isOwner || canClearLocalData
+      ? [
+          {
+            key: "advanced" as const,
+            label: t("settings.tabs.advanced"),
+            icon: Wrench,
           },
         ]
       : []),
     {
-      key: "advanced",
-      label: t("settings.tabs.advanced"),
-      icon: Wrench,
-      colorClass: "text-emerald-700",
-      bgColorClass: "bg-emerald-50/80",
-      hoverColorClass: "hover:bg-emerald-50/40",
-      iconColorClass: "text-emerald-600",
-    },
-    {
       key: "account",
       label: t("settings.tabs.account"),
       icon: Shield,
-      colorClass: "text-emerald-700",
-      bgColorClass: "bg-emerald-50/80",
-      hoverColorClass: "hover:bg-emerald-50/40",
-      iconColorClass: "text-emerald-600",
+    },
+    {
+      key: "system",
+      label: t("systemInfo.title"),
+      icon: Info,
     },
   ];
 
+  const selectedTab = tabItems.find((item) => item.key === requestedTab)?.key ?? null;
+  const activeTab = selectedTab ?? "general";
+  const activeMobileTab = selectedTab;
+
+  const mobileTabItems = tabItems.filter((item) => item.key !== "shortcuts" || import.meta.env.DEV);
+
   const handleBack = () => {
-    if (activeMobileTab !== null) {
-      setActiveMobileTab(null);
+    if (window.matchMedia("(max-width: 1023px)").matches && activeMobileTab !== null) {
+      selectTab(null);
     } else {
       onClose();
     }
@@ -198,31 +243,39 @@ export const SettingsPane = ({
     return User;
   })();
 
-  const HeaderIconColorClass = (() => {
-    if (activeMobileTab !== null) {
-      const activeItem = tabItems.find((item) => item.key === activeMobileTab);
-      return activeItem ? activeItem.iconColorClass : "text-emerald-700";
-    }
-    return "text-emerald-700";
-  })();
-
-  const renderTabContent = (key: TabKey) => {
+  const desktopViewport = useSyncExternalStore(subscribeViewport, isDesktopViewport);
+  const renderTabContent = (key: TabKey, desktopLayout: boolean) => {
+    // Mount only the visible layout so hidden tabs do not load code or run queries.
+    if (desktopLayout !== desktopViewport) return null;
     switch (key) {
       case "general":
+      case "reading":
+      case "editing":
         return (
-          <SettingsGroup>
+          <div className="grid gap-6">
             <PreferenceCard
+              section={key}
               imageCompressionEnabled={imageCompressionEnabled}
               onImageCompressionChange={onImageCompressionChange}
-              syncIntervalMs={syncIntervalMs}
-              onSyncIntervalChange={onSyncIntervalChange}
+              noteProse={noteProse}
+              onNoteProseChange={onNoteProseChange}
+            />
+            {key === "general" ? (
+              <div className="hidden overflow-hidden rounded-xl border border-slate-200 bg-card lg:block">
+                <FeedbackLink />
+              </div>
+            ) : null}
+          </div>
+        );
+      case "shortcuts":
+        return (
+          <div className="grid gap-6">
+            <AiSpaceShortcutSettingsItem />
+            <ShortcutSettingsItem
               shortcutSettings={shortcutSettings}
               onShortcutSettingsChange={onShortcutSettingsChange}
-              editorContentAlignment={editorContentAlignment}
-              onEditorContentAlignmentChange={onEditorContentAlignmentChange}
             />
-            <FeedbackLink className="hidden lg:flex" />
-          </SettingsGroup>
+          </div>
         );
       case "users":
         return isOwner ? (
@@ -233,23 +286,50 @@ export const SettingsPane = ({
       case "data":
         return (
           <SettingsGroup>
-            <DataExportCard refreshWorkspaceAfterImport={refreshWorkspaceAfterImport} />
-            <EvernoteImportGuideCard />
+            {import.meta.env.DEV && (
+              <div className="flex items-center justify-between rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-300">
+                <span>Dev 预览模式：{devShowWebExport ? "当前为 Web 端原生导出卡片" : "当前为桌面端备份与恢复预览"}</span>
+                <button
+                  type="button"
+                  className="font-medium underline hover:text-amber-900 dark:hover:text-amber-100"
+                  onClick={() => setDevShowWebExport((prev) => !prev)}
+                >
+                  {devShowWebExport ? "切换到桌面端预览" : "切换到 Web 原生导出"}
+                </button>
+              </div>
+            )}
+            {window.edgeeverDesktop?.backup || (import.meta.env.DEV && !devShowWebExport) ? (
+              <DesktopScheduledBackupCard />
+            ) : (
+              <DataExportCard refreshWorkspaceAfterImport={refreshWorkspaceAfterImport} />
+            )}
+            <ThirdPartyImportCard controller={noteImport} defaultNotebookId={defaultImportNotebookId} />
           </SettingsGroup>
         );
+      case "sharing":
+        return <ShareManagementCard userId={user?.id ?? null} onOpenMemo={onOpenMemo} />;
       case "ai":
         return (
           <SettingsGroup>
+            <DesktopAcpAgentCard />
             <AiModelCard />
+          </SettingsGroup>
+        );
+      case "speech":
+        return (
+          <SettingsGroup>
+            <SpeechTranscriptionCard demoMode={demoMode} />
+          </SettingsGroup>
+        );
+      case "mcp":
+        return (
+          <SettingsGroup>
             <McpConfigCard />
-            <AiPromptsCard onOpenLibrary={onOpenAiPrompts} />
-            <AdvancedPlayCard />
           </SettingsGroup>
         );
       case "advanced":
         return (
           <SettingsGroup>
-            <AiTagSuggestionPromptCard />
             {isOwner ? <ObjectStorageCard demoMode={demoMode} /> : null}
             {canClearLocalData ? <DesktopLocalDataCard /> : null}
           </SettingsGroup>
@@ -257,25 +337,24 @@ export const SettingsPane = ({
       case "account":
         return (
           <SettingsGroup>
-            <AccountInfoCard user={user} />
+            <AccountInfoCard user={user} isLoggingOut={isLoggingOut} onLogout={onLogout} />
             <PasswordCard authRequired={authRequired} demoMode={demoMode} />
+            {demoMode ? null : <TwoFactorCard authRequired={authRequired} />}
             {demoMode ? null : (
-              <LoginDevicesCard
-                authRequired={authRequired}
-                isLoggingOut={isLoggingOut}
-                onLogout={onLogout}
-              />
+              <LoginDevicesCard authRequired={authRequired} />
             )}
           </SettingsGroup>
         );
+      case "system":
+        return <SystemInfoPanel />;
       default:
         return null;
     }
   };
 
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-x-hidden bg-slate-50">
-      <header className="flex h-[calc(3.5rem+env(safe-area-inset-top))] shrink-0 items-end justify-between border-b border-slate-200 bg-white px-4 pb-3 pt-[env(safe-area-inset-top)] lg:h-16 lg:items-center lg:px-6 lg:pb-0 lg:pt-0">
+    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-x-hidden bg-workspace-canvas">
+      <header className="flex h-[calc(3.5rem+env(safe-area-inset-top))] shrink-0 items-end justify-between border-b border-slate-200 bg-card px-4 pb-3 pt-[env(safe-area-inset-top)] lg:h-16 lg:items-center lg:px-6 lg:pb-0 lg:pt-0">
         <div className="flex min-w-0 items-center gap-3">
           <Button
             size="icon"
@@ -289,21 +368,18 @@ export const SettingsPane = ({
           </Button>
           <div className="min-w-0">
             <h1 className={`flex items-center gap-2 ${WORKSPACE_PAGE_TITLE_CLASSNAME}`}>
-              <HeaderIcon className={cn("h-4 w-4 shrink-0 transition-colors", HeaderIconColorClass)} />
+              <HeaderIcon className="h-4 w-4 shrink-0 text-slate-900" />
               <span className="truncate text-slate-900">{getHeaderTitle()}</span>
             </h1>
           </div>
         </div>
         <div className="flex items-center gap-1">
-          <PluginToolbarMenu
-            host={pluginHost}
-            onManage={onOpenPluginMarketplace}
-          />
+          <ExecutionCenterButton onClick={onOpenExecutionCenter} />
           <ThemeToggle className="inline-flex" showLabel />
         </div>
       </header>
 
-      <div className="flex flex-1 min-h-0 min-w-0 bg-slate-50/50">
+      <div className="flex min-h-0 min-w-0 flex-1 bg-workspace-canvas">
         {/* 桌面端布局：双栏 */}
         <div className="hidden lg:flex flex-1 min-h-0 min-w-0 mx-auto max-w-5xl px-6 py-6 gap-6">
           {/* 左侧垂直 Tab 栏 */}
@@ -315,45 +391,62 @@ export const SettingsPane = ({
                 <button
                   key={item.key}
                   type="button"
-                  onClick={() => setActiveTab(item.key)}
+                  onClick={() => selectTab(item.key)}
                   className={cn(
-                    "flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold transition-all duration-150 text-left w-full",
+                    "flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs leading-5 transition-all duration-150 text-left w-full",
                     isSelected
-                      ? `${item.colorClass} ${item.bgColorClass}`
-                      : "text-slate-600 hover:bg-slate-200/50 hover:text-slate-900"
+                      ? "bg-workspace-selection font-normal text-slate-950"
+                      : "font-normal text-slate-600 hover:bg-workspace-hover hover:text-slate-900"
                   )}
                 >
-                  <Icon className={cn("h-4 w-4 shrink-0 transition-colors", isSelected ? item.colorClass : "text-slate-400")} />
-                  {item.label}
+                  <span className="relative flex h-4 w-4 shrink-0 items-center justify-center">
+                    <Icon className={cn("h-4 w-4 transition-colors", isSelected ? "text-slate-950" : "text-slate-400")} />
+                    {item.key === "system" && deployedUpdateUnseen ? <span className="absolute -right-1 -top-1 h-1.5 w-1.5 rounded-full bg-emerald-500 ring-2 ring-workspace-canvas" /> : null}
+                  </span>
+                  <span className="flex-1 truncate">{item.label}</span>
+                  {item.badge ? (
+                    <span
+                      className={cn(
+                        "rounded-full px-1.5 py-0.5 text-xs font-semibold leading-none",
+                        isSelected
+                          ? "bg-slate-200 text-slate-950"
+                          : "bg-slate-200/80 text-slate-600"
+                      )}
+                    >
+                      {item.badge}
+                    </span>
+                  ) : null}
                 </button>
               );
             })}
           </aside>
 
           {/* 右侧设置内容区 */}
-          <main className="flex-1 min-w-0 overflow-y-auto pr-2">
+          <main className="flex-1 min-w-0 overflow-y-auto [scrollbar-gutter:stable] pr-2">
             <m.div key={activeTab} className="grid gap-4" {...contentEnterMotion}>
-              {renderTabContent(activeTab)}
+              <Suspense fallback={<SettingsLoadingFallback />}>
+                {renderTabContent(activeTab, true)}
+              </Suspense>
             </m.div>
           </main>
         </div>
 
         {/* 移动端布局 */}
-        <div className="flex lg:hidden flex-1 flex-col min-h-0 min-w-0 overflow-y-auto px-4 py-4">
+        <div className="flex lg:hidden flex-1 flex-col min-h-0 min-w-0 overflow-y-auto [scrollbar-gutter:stable] px-4 py-4">
           {activeMobileTab === null ? (
             /* 分类主菜单 */
             <div className="grid gap-2">
-              <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
+              <div className="overflow-hidden rounded-2xl border border-slate-200 bg-card">
                 <button
                   type="button"
                   onClick={onOpenTemplates}
                   className="flex w-full items-center justify-between gap-4 p-4 text-left transition-colors hover:bg-slate-50/50"
                 >
                   <div className="flex items-center gap-3">
-                    <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-50/80">
-                      <LayoutTemplate className="h-4 w-4 text-emerald-600" />
+                    <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100">
+                      <LayoutTemplate className="h-4 w-4 text-slate-700" />
                     </div>
-                    <span className="text-sm font-semibold text-slate-800">{t("nav.templates")}</span>
+                    <span className="text-xs font-normal leading-5 text-slate-800">{t("nav.templates")}</span>
                   </div>
                   <ChevronRight className="h-4 w-4 text-slate-400" />
                 </button>
@@ -363,65 +456,53 @@ export const SettingsPane = ({
                   className="flex w-full items-center justify-between gap-4 border-t border-slate-100 p-4 text-left transition-colors hover:bg-slate-50/50"
                 >
                   <div className="flex items-center gap-3">
-                    <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-50/80">
-                      <Sparkles className="h-4 w-4 text-emerald-600" />
+                    <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100">
+                      <Sparkles className="h-4 w-4 text-slate-700" />
                     </div>
-                    <span className="text-sm font-semibold text-slate-800">{t("nav.prompts")}</span>
+                    <span className="text-xs font-normal leading-5 text-slate-800">{t("nav.prompts")}</span>
                   </div>
                   <ChevronRight className="h-4 w-4 text-slate-400" />
                 </button>
               </div>
-              <div className="divide-y divide-slate-100 overflow-hidden rounded-2xl border border-slate-200 bg-white">
-                {tabItems.map((item) => {
+              <div className="divide-y divide-slate-100 overflow-hidden rounded-2xl border border-slate-200 bg-card">
+                {mobileTabItems.map((item) => {
                   const Icon = item.icon;
                   return (
                     <button
                       key={item.key}
                       type="button"
-                      onClick={() => setActiveMobileTab(item.key)}
+                      onClick={() => selectTab(item.key)}
                       className="flex w-full items-center justify-between gap-4 p-4 text-left transition-colors hover:bg-slate-50/50"
                     >
                       <div className="flex items-center gap-3">
-                        <div className={cn("flex h-8 w-8 items-center justify-center rounded-lg", item.bgColorClass)}>
-                          <Icon className={cn("h-4 w-4", item.iconColorClass)} />
+                        <div className="relative flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100">
+                          <Icon className="h-4 w-4 text-slate-700" />
+                          {item.key === "system" && deployedUpdateUnseen ? <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-emerald-500 ring-2 ring-card" /> : null}
                         </div>
-                        <span className="text-sm font-semibold text-slate-800">{item.label}</span>
+                        <span className="text-xs font-normal leading-5 text-slate-800">{item.label}</span>
+                        {item.badge ? (
+                          <span className={BETA_BADGE_CLASSNAME}>{item.badge}</span>
+                        ) : null}
                       </div>
                       <ChevronRight className="h-4 w-4 text-slate-400" />
                     </button>
                   );
                 })}
               </div>
-              <div className="divide-y divide-slate-100 overflow-hidden rounded-2xl border border-slate-200 bg-white">
-                <button
-                  type="button"
-                  onClick={() => setSystemInfoOpen(true)}
-                  className="flex min-h-16 w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-slate-600 transition-colors hover:bg-slate-200/50 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70"
-                >
-                  <span className="flex min-w-0 items-center gap-3">
-                    <span className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-50/80">
-                      <Info className="h-4 w-4 text-emerald-600" />
-                      {deployedUpdateUnseen ? <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-emerald-500 ring-2 ring-white" /> : null}
-                    </span>
-                    <span className="min-w-0">
-                      <span className="block truncate text-sm font-semibold">{t("systemInfo.title")}</span>
-                      <span className="mt-0.5 block truncate text-xs text-slate-500">{t("systemInfo.description")}</span>
-                    </span>
-                  </span>
-                  <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
-                </button>
+              <div className="overflow-hidden rounded-2xl border border-slate-200 bg-card">
                 <FeedbackLink />
               </div>
             </div>
           ) : (
             /* 详情页面 */
             <m.div key={activeMobileTab} className="grid gap-4" {...contentEnterMotion}>
-              {renderTabContent(activeMobileTab)}
+              <Suspense fallback={<SettingsLoadingFallback />}>
+                {renderTabContent(activeMobileTab, false)}
+              </Suspense>
             </m.div>
           )}
         </div>
       </div>
-      <SystemInfoDialog open={systemInfoOpen} onOpenChange={setSystemInfoOpen} />
     </div>
   );
 };

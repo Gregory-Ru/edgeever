@@ -5,6 +5,7 @@ import { memo, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/utils";
 import { loadPdfJs } from "./pdfjs-loader";
+import { loadPdfDocumentSource } from "./pdf-document-source";
 import {
   calculatePdfThumbnailScale,
   isPdfThumbnailEligible,
@@ -73,7 +74,9 @@ export const PdfThumbnail = memo(({ url, label, byteSize, className }: PdfThumbn
       if (cancelled) return;
       const pdfjs = await loadPdfJs();
       if (cancelled) return;
-      loadingTask = pdfjs.getDocument({ url });
+      const source = await loadPdfDocumentSource(url);
+      if (cancelled) return;
+      loadingTask = pdfjs.getDocument(source);
       const document = await loadingTask.promise;
       const firstPage = await document.getPage(1);
       if (!cancelled) setPage(firstPage);
@@ -125,14 +128,14 @@ export const PdfThumbnail = memo(({ url, label, byteSize, className }: PdfThumbn
 
   return (
     <span ref={hostRef} className={cn("relative flex h-full w-full items-center justify-center overflow-hidden", className)}>
-      {!rendered ? <FileText className="h-8 w-8 text-rose-600" aria-hidden="true" /> : null}
+      {!rendered ? <FileText className="h-8 w-8 text-slate-600" aria-hidden="true" /> : null}
       <canvas
         ref={canvasRef}
         role={rendered ? "img" : undefined}
         aria-label={rendered ? t("assets.pdfThumbnail", { filename: label }) : undefined}
         aria-hidden={rendered ? undefined : true}
         className={cn(
-          "absolute max-h-full max-w-full bg-white shadow-sm transition-opacity duration-200",
+          "edgeever-paper absolute max-h-full max-w-full bg-white shadow-sm transition-opacity duration-200",
           rendered ? "opacity-100" : "opacity-0",
         )}
       />

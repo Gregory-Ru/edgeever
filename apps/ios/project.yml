@@ -14,14 +14,18 @@ packages:
   Pow:
     url: https://github.com/EmergeTools/Pow
     from: 1.0.0
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation
+    exactVersion: 0.9.20
 settings:
   base:
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
     SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: false
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-    CURRENT_PROJECT_VERSION: 40
-    MARKETING_VERSION: 1.42.1
+    # MARKETING_VERSION and CURRENT_PROJECT_VERSION live only in
+    # Config/Version.xcconfig. Hardcoding them here makes xcodegen overwrite
+    # the Release tag during ci_post_clone.
     # Automatic signing: required for Xcode Cloud (managed certs/profiles for
     # App Store + Development exports). Local ExportOptions.plist still pins
     # App Store profiles for Scripts/archive-app-store.sh export.
@@ -41,16 +45,27 @@ targets:
       - path: EdgeEver
         excludes:
           - Resources/Info.plist
+          - Resources/EditorBundle/assets
+      - path: Shared
+      - path: ../desktop/src/main/wechat-chat-transcript.cjs
+        buildPhase: resources
+      - path: EdgeEver/Resources/EditorBundle/assets
+        type: folder
+        buildPhase: resources
     resources:
       - path: EdgeEver/Resources/Assets.xcassets
       - path: EdgeEver/Resources/Localizable.xcstrings
       - path: EdgeEver/Resources/PrivacyInfo.xcprivacy
       - path: EdgeEver/Resources/EditorBundle
+        excludes:
+          - assets
     dependencies:
       - package: GRDB
         product: GRDB
       - package: Pow
         product: Pow
+      - package: ZIPFoundation
+        product: ZIPFoundation
       - target: ShareExtension
     embed:
       - path: ShareExtension.appex
@@ -79,6 +94,11 @@ targets:
         CFBundleName: EdgeEver
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundleLocalizations:
+          - en
+          - zh-Hans
+          - ja
+          - pl
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -110,6 +130,9 @@ targets:
       - path: ShareExtension
         excludes:
           - Info.plist
+      - path: Shared
+      - path: EdgeEver/Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
     settings:
       base:
         # Keep the existing App Store App ID used by the previous RN share extension.

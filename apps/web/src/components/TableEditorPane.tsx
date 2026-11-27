@@ -1,0 +1,1175 @@
+import { AI_ASSISTANT_LAUNCHER_POSITION } from "@/lib/ai-assistant-launcher";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { defaultRangeExtractor, useVirtualizer, type Range } from "@tanstack/react-virtual";
+import { CalendarDays, Check, ChevronLeft, Copy, Download, ExternalLink, Form, Hash, Link2, List, Paperclip, Pencil, Plus, RefreshCw, Sparkles, SquareCheck, Table2, Trash2, Type, X } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import {
+  addTableField,
+  addTableRecord,
+  applyTableView,
+  buildTableDocumentMarkdown,
+  createTableId,
+  markdownToDoc,
+  parseTableDocument,
+  removeTableField,
+  removeTableRecord,
+  getTableViews,
+  saveTableViews,
+  listTableAttachmentResourceIds,
+  TABLE_ATTACHMENT_LIMIT,
+  TABLE_FIELD_LIMIT,
+  TABLE_FIELD_TYPES,
+  TABLE_VIEW_SCHEMA_VERSION,
+  TABLE_RECORD_LIMIT,
+  tableAttachmentUrl,
+  tableDocumentToCsv,
+  updateTableCell,
+  updateTableField,
+  type MemoDetail,
+  type Notebook,
+  type TableAttachment,
+  type TableCellValue,
+  type TableDocument,
+  type TableField,
+  type TableFieldType,
+  type NamedTableView,
+  type TableRecord,
+} from "@edgeever/shared";
+import { AiSidebar, readAiSidebarOpen, writeAiSidebarOpen } from "@/components/ai-sidebar/AiSidebar";
+import { AiSidebarErrorBoundary } from "@/components/ai-sidebar/AiSidebarErrorBoundary";
+import { IconTooltip } from "@/components/editor/EditorPaneChrome";
+import { MemoTitleInput } from "@/components/MemoTitleInput";
+import { TableFormDialog } from "@/components/dialogs/TableFormDialog";
+import { TableViewControls } from "@/components/TableViewControls";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { api, getConfiguredDesktopApiBaseUrl } from "@/lib/api";
+import { acknowledgeTableUploads } from "@/lib/table-upload-lifecycle";
+import { copyImageUrlToClipboard } from "@/lib/clipboard";
+import { toDesktopResourceDownloadUrl, toDesktopResourceUrl } from "@/lib/desktop-resources";
+import { EDITOR_LOCAL_SAVE_DELAY_MS, formatShortcutBinding, getNotebookMoveOptions, type ShortcutSettings } from "@/lib/app-helpers";
+import { createLocalEditSession } from "@/components/editor/editor-pane-helpers";
+import { isLocalMemoId } from "@/lib/local-mirror";
+import { isBrowserOffline } from "@/lib/network-status";
+import { resolveSafeTableUrl } from "@/lib/table-url";
+import type { EdgeEverRepository } from "@/lib/repository";
+import type { MemoEditSession } from "@edgeever/shared";
+
+type TableEditorPaneProps = {
+  memo: MemoDetail;
+  notebooks: Notebook[];
+  repository: EdgeEverRepository;
+  readOnly: boolean;
+  onBackToList: () => void;
+  onSaved: (memo: MemoDetail) => Promise<void>;
+  aiAssistantOpenToken: number;
+  shortcutSettings: ShortcutSettings;
+  companionAvailable: boolean;
+  beforeCompanionApply?: () => Promise<void>;
+  onCompanionNotesChanged?: () => Promise<void>;
+  onOpenCompanionNote?: (id: string, notebookId: string) => void;
+};
+
+type EditingCell = { recordId: string; fieldId: string };
+type AttachmentUploadState = "uploading" | { error: string };
+const attachmentUploadKey = (recordId: string, fieldId: string) => JSON.stringify([recordId, fieldId]);
+
+const controlClassName = "h-8 rounded-md border border-slate-200 bg-card px-2 text-xs text-slate-700 outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20 disabled:cursor-not-allowed disabled:opacity-50";
+
+type TableDraft = { title: string; document: TableDocument };
+
+const markdownCache = new WeakMap<TableDocument, ReturnType<typeof buildTableDocumentMarkdown>>();
+const markdownFor = (document: TableDocument) => {
+  const cached = markdownCache.get(document);
+  if (cached) return cached;
+  const rendered = buildTableDocumentMarkdown(document);
+  markdownCache.set(document, rendered);
+  return rendered;
+};
+const isSameDraft = (left: TableDraft | null, right: TableDraft) =>
+  left?.title === right.title && (left.document === right.document
+    || markdownFor(left.document).markdown === markdownFor(right.document).markdown);
+
+const TABLE_ROW_ESTIMATE = 41;
+const TABLE_ROW_OVERSCAN = 6;
+const TABLE_FIELD_WIDTH = 160;
+const TABLE_ATTACHMENT_WIDTH = 240;
+const TABLE_ACTION_WIDTH = 48;
+
+const VirtualRowGap = ({ height, columns }: { height: number; columns: number }) =>
+  height > 0 ? <tr aria-hidden="true"><td colSpan={columns} style={{ height }} /></tr> : null;
+
+const viewSelectionKey = (id: string) => `edgeever.table-view.v1:${id}`;
+const readTableViewSelection = (id: string) => {
+  try { return window.localStorage.getItem(viewSelectionKey(id)); } catch { return null; }
+};
+
+const FIELD_ICONS = { text: Type, number: Hash, checkbox: SquareCheck, date: CalendarDays, select: List, url: Link2, attachment: Paperclip };
+
+const optionText = (field: TableField) => (field.options ?? []).join(", ");
+
+const parseOptionText = (value: string) => value.split(/[,，]/).map((item) => item.trim()).filter(Boolean);
+
+const displayCell = (field: TableField, value: TableCellValue) => {
+  if (field.type === "checkbox") return value === true ? "true" : "false";
+  if (Array.isArray(value)) return value.map((item) => item.filename).join(", ");
+  if (value === null || value === undefined || value === "") return "";
+  return String(value);
+};
+
+const FieldHeader = ({
+  document,
+  field,
+  readOnly,
+  onChange,
+}: {
+  document: TableDocument;
+  field: TableField;
+  readOnly: boolean;
+  onChange: (document: TableDocument) => void;
+}) => {
+  const { t } = useTranslation();
+  const [name, setName] = useState(field.name);
+  const [options, setOptions] = useState(optionText(field));
+  const Icon = FIELD_ICONS[field.type];
+  useEffect(() => setName(field.name), [field.name]);
+  useEffect(() => setOptions(optionText(field)), [field.id, field.options]);
+  const commitName = () => {
+    const next = name.trim();
+    if (next && next !== field.name) onChange(updateTableField(document, field.id, { name: next }));
+    else setName(field.name);
+  };
+  const commitOptions = () => onChange(updateTableField(document, field.id, { options: parseOptionText(options) }));
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          className="flex w-full min-w-36 items-center gap-1.5 rounded-md px-2 py-1 text-left text-xs font-medium text-slate-600 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20"
+          aria-label={t("structuredTable.editField", { name: field.name })}
+          disabled={readOnly}
+        >
+          <Icon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <span className="truncate">{field.name}</span>
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="w-64 space-y-2 p-2">
+        <label className="block space-y-1 text-xs text-slate-500">
+          <span>{t("structuredTable.fieldName")}</span>
+          <Input value={name} onChange={(event) => setName(event.target.value)} onBlur={commitName} aria-label={t("structuredTable.fieldName")} />
+        </label>
+        <label className="block space-y-1 text-xs text-slate-500">
+          <span>{t("structuredTable.fieldType")}</span>
+          <select
+            className={`${controlClassName} w-full`}
+            value={field.type}
+            aria-label={t("structuredTable.fieldType")}
+            onChange={(event) => onChange(updateTableField(document, field.id, { type: event.target.value as TableFieldType }))}
+          >
+            {TABLE_FIELD_TYPES.map((type) => <option key={type} value={type}>{t(`structuredTable.types.${type}`)}</option>)}
+          </select>
+        </label>
+        {field.type === "select" ? (
+          <label className="block space-y-1 text-xs text-slate-500">
+            <span>{t("structuredTable.selectOptions")}</span>
+            <Input
+              value={options}
+              placeholder={t("structuredTable.selectOptionsHint")}
+              aria-label={t("structuredTable.selectOptions")}
+              onChange={(event) => setOptions(event.target.value)}
+              onBlur={commitOptions}
+            />
+          </label>
+        ) : null}
+        <DropdownMenuItem
+          disabled={document.fields.length <= 1}
+          onSelect={() => onChange(removeTableField(document, field.id))}
+        >
+          <Trash2 className="h-4 w-4" />
+          {t("structuredTable.deleteField")}
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+};
+
+const attachmentItems = (value: TableCellValue): TableAttachment[] => Array.isArray(value) ? value : [];
+
+const isImageAttachment = (item: TableAttachment) => item.mimeType.toLowerCase().startsWith("image/");
+
+const downloadTableAttachment = (href: string, filename: string) => {
+  const anchor = document.createElement("a");
+  anchor.href = toDesktopResourceDownloadUrl(href, filename);
+  anchor.download = filename;
+  anchor.rel = "noreferrer";
+  anchor.click();
+};
+
+const AttachmentCell = ({
+  field,
+  record,
+  memoId,
+  readOnly,
+  repository,
+  onAdd,
+  onRemove,
+  onUploaded,
+  uploadState,
+  onUploadState,
+}: {
+  field: TableField;
+  record: TableRecord;
+  memoId: string;
+  readOnly: boolean;
+  repository: EdgeEverRepository;
+  onAdd: (attachment: TableAttachment) => boolean;
+  onRemove: (resourceId: string) => void;
+  onUploaded: (resourceId: string) => void;
+  uploadState: AttachmentUploadState | undefined;
+  onUploadState: (state: AttachmentUploadState | undefined) => void;
+}) => {
+  const { t } = useTranslation();
+  const inputRef = useRef<HTMLInputElement>(null);
+  const copyTimer = useRef<number | null>(null);
+  const uploading = uploadState === "uploading";
+  const uploadError = typeof uploadState === "object" ? uploadState.error : null;
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
+  const items = attachmentItems(record.cells[field.id] ?? null);
+  const limitReached = items.length >= TABLE_ATTACHMENT_LIMIT;
+
+  useEffect(() => () => {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+  }, []);
+
+  const copyImage = async (href: string, resourceId: string) => {
+    setCopyError(null);
+    const copied = await copyImageUrlToClipboard(href);
+    if (!copied) {
+      setCopiedId(null);
+      setCopyError(t("structuredTable.copyImageFailed"));
+      return;
+    }
+    setCopiedId(resourceId);
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    copyTimer.current = window.setTimeout(() => {
+      setCopiedId((current) => current === resourceId ? null : current);
+    }, 2000);
+  };
+
+  const uploadFiles = async (files: FileList | null) => {
+    if (!files?.length || readOnly || uploading) return;
+    onUploadState("uploading");
+    try {
+      for (const file of files) {
+        const { resource } = await repository.uploadMemoResource(memoId, file);
+        const added = onAdd({
+          resourceId: resource.id,
+          filename: resource.filename || file.name,
+          mimeType: resource.mimeType || file.type,
+          byteSize: resource.byteSize ?? file.size,
+        });
+        if (!added) {
+          void repository.deleteResource(resource.id).catch(() => undefined);
+          break;
+        }
+        onUploaded(resource.id);
+      }
+      onUploadState(undefined);
+    } catch (error) {
+      onUploadState({ error: error instanceof Error ? error.message : t("structuredTable.saveError") });
+    } finally {
+      if (inputRef.current) inputRef.current.value = "";
+    }
+  };
+
+  return (
+    <div className="flex min-w-36 flex-col gap-1 px-2">
+      {items.map((item) => {
+        const href = toDesktopResourceUrl(tableAttachmentUrl(item.resourceId));
+        const image = isImageAttachment(item);
+        const openLabel = t("structuredTable.openAttachment", { name: item.filename });
+        const copied = copiedId === item.resourceId;
+        return (
+          <div key={item.resourceId} className="group/attachment flex items-center gap-1">
+            {image ? (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <a
+                    href={href}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="h-8 w-8 shrink-0 overflow-hidden rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20"
+                    aria-label={openLabel}
+                  >
+                    <img src={href} alt="" className="h-full w-full object-cover" />
+                  </a>
+                </TooltipTrigger>
+                <TooltipContent>{openLabel}</TooltipContent>
+              </Tooltip>
+            ) : (
+              <>
+                <Paperclip className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                <a href={href} className="min-w-0 flex-1 truncate text-sm text-slate-800 underline-offset-2 hover:underline" target="_blank" rel="noreferrer">{item.filename}</a>
+              </>
+            )}
+            <div className="hidden items-center gap-1 group-hover/attachment:flex group-focus-within/attachment:flex">
+              {image ? (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="h-8 w-8"
+                      aria-label={copied ? t("structuredTable.imageCopied") : t("structuredTable.copyImage")}
+                      onClick={() => { void copyImage(href, item.resourceId); }}
+                    >
+                      {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>{copied ? t("structuredTable.imageCopied") : t("structuredTable.copyImage")}</TooltipContent>
+                </Tooltip>
+              ) : null}
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-8 w-8"
+                    aria-label={t("structuredTable.downloadAttachment", { name: item.filename })}
+                    onClick={() => downloadTableAttachment(href, item.filename)}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>{t("structuredTable.downloadAttachment", { name: item.filename })}</TooltipContent>
+              </Tooltip>
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-8 w-8"
+              aria-label={t("structuredTable.removeAttachment", { name: item.filename })}
+              disabled={readOnly}
+              onClick={() => onRemove(item.resourceId)}
+            >
+              <X className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        );
+      })}
+      <input
+        ref={inputRef}
+        type="file"
+        multiple
+        className="sr-only"
+        aria-label={t("structuredTable.addAttachment")}
+        disabled={readOnly || uploading || limitReached}
+        onChange={(event) => { void uploadFiles(event.target.files); }}
+      />
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className="h-8 justify-start px-0 text-xs"
+        disabled={readOnly || uploading || limitReached}
+        aria-label={limitReached ? t("structuredTable.attachmentLimit") : t("structuredTable.addAttachment")}
+        onClick={() => inputRef.current?.click()}
+      >
+        <Plus className="h-3.5 w-3.5" />
+        {uploading ? t("structuredTable.uploading") : limitReached ? t("structuredTable.attachmentLimit") : t("structuredTable.addAttachment")}
+      </Button>
+      {uploadError ? <p className="text-xs text-rose-600">{uploadError}</p> : null}
+      {copyError ? <p className="text-xs text-rose-600" role="alert">{copyError}</p> : null}
+    </div>
+  );
+};
+
+const RecordCell = ({
+  document,
+  field,
+  record,
+  active,
+  readOnly,
+  onEdit,
+  memoId,
+  repository,
+  onCommit,
+  onDraft,
+  onChange,
+  onAdd,
+  onRemove,
+  onUploaded,
+  uploadState,
+  onUploadState,
+}: {
+  document: TableDocument;
+  field: TableField;
+  record: TableRecord;
+  active: boolean;
+  readOnly: boolean;
+  onEdit: (cell: EditingCell | null) => void;
+  memoId: string;
+  repository: EdgeEverRepository;
+  onCommit: (value: string) => void;
+  onDraft: (value: string) => void;
+  onChange: (document: TableDocument) => void;
+  onAdd: (attachment: TableAttachment) => boolean;
+  onRemove: (resourceId: string) => void;
+  onUploaded: (resourceId: string) => void;
+  uploadState: AttachmentUploadState | undefined;
+  onUploadState: (state: AttachmentUploadState | undefined) => void;
+}) => {
+  const { t } = useTranslation();
+  const value = record.cells[field.id] ?? null;
+  const text = displayCell(field, value);
+  const [draft, setDraft] = useState(text);
+  useEffect(() => { if (active) setDraft(text); }, [active, text]);
+  if (field.type === "attachment") {
+    return (
+      <AttachmentCell
+        field={field}
+        record={record}
+        memoId={memoId}
+        readOnly={readOnly}
+        repository={repository}
+        onAdd={onAdd}
+        onRemove={onRemove}
+        onUploaded={onUploaded}
+        uploadState={uploadState}
+        onUploadState={onUploadState}
+      />
+    );
+  }
+  if (field.type === "checkbox") {
+    return (
+      <Checkbox
+        checked={value === true}
+        disabled={readOnly}
+        aria-label={field.name}
+        onCheckedChange={(checked) => onChange(updateTableCell(document, record.id, field.id, checked === true))}
+      />
+    );
+  }
+  if (!active) {
+    const safeUrl = field.type === "url" ? resolveSafeTableUrl(text) : null;
+    if (safeUrl) {
+      return (
+        <div className="group/url-cell flex h-8 w-full min-w-36 items-center gap-1 px-2">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <a
+                href={safeUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex min-w-0 flex-1 items-center gap-1 rounded-sm text-sm text-foreground underline decoration-foreground/40 underline-offset-2 hover:decoration-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20"
+                aria-label={t("structuredTable.openUrl", { url: safeUrl })}
+              >
+                <span className="truncate">{text}</span>
+                <ExternalLink className="h-3 w-3 shrink-0 opacity-70" aria-hidden="true" />
+              </a>
+            </TooltipTrigger>
+            <TooltipContent className="max-w-xs break-all">{t("structuredTable.openUrl", { url: safeUrl })}</TooltipContent>
+          </Tooltip>
+          {!readOnly ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="h-7 w-7 shrink-0 opacity-70 transition-opacity md:opacity-0 md:group-hover/url-cell:opacity-100 md:group-focus-within/url-cell:opacity-100 focus-visible:opacity-100"
+                  aria-label={t("structuredTable.editUrl", { name: field.name })}
+                  onClick={() => onEdit({ recordId: record.id, fieldId: field.id })}
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>{t("structuredTable.editUrlTooltip")}</TooltipContent>
+            </Tooltip>
+          ) : null}
+        </div>
+      );
+    }
+    return (
+      <button
+        type="button"
+        className="block h-8 w-full min-w-36 truncate rounded-md px-2 text-left text-sm text-slate-800 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20 disabled:hover:bg-transparent"
+        disabled={readOnly}
+        onClick={() => onEdit({ recordId: record.id, fieldId: field.id })}
+      >
+        {text && field.type === "select" ? (
+          <span className="inline-block max-w-full truncate rounded-md bg-muted px-2 py-0.5 align-middle text-xs font-medium text-foreground">{text}</span>
+        ) : text || <span className="text-slate-300">—</span>}
+      </button>
+    );
+  }
+  if (field.type === "select") {
+    const options = field.options ?? [];
+    const choices = draft && !options.includes(draft) ? [draft, ...options] : options;
+    return (
+      <select
+        autoFocus
+        className={`${controlClassName} w-full min-w-36`}
+        value={draft}
+        aria-label={field.name}
+        onChange={(event) => {
+          setDraft(event.target.value);
+          onDraft(event.target.value);
+          onCommit(event.target.value);
+        }}
+      >
+        <option value="" />
+        {choices.map((option) => <option key={option} value={option}>{option}</option>)}
+      </select>
+    );
+  }
+  return (
+    <input
+      autoFocus
+      className={`${controlClassName} w-full min-w-36`}
+      type={field.type === "number" ? "number" : field.type === "date" ? "date" : field.type === "url" ? "url" : "text"}
+      value={draft}
+      aria-label={field.name}
+      onChange={(event) => {
+        setDraft(event.target.value);
+        onDraft(event.target.value);
+      }}
+      onBlur={() => onCommit(draft)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          onCommit(draft);
+        }
+        if (event.key === "Escape") onEdit(null);
+      }}
+    />
+  );
+};
+
+export const TableEditorPane = ({
+  memo,
+  notebooks,
+  repository,
+  readOnly,
+  onBackToList,
+  onSaved,
+  aiAssistantOpenToken,
+  shortcutSettings,
+  companionAvailable,
+  beforeCompanionApply,
+  onCompanionNotesChanged,
+  onOpenCompanionNote,
+}: TableEditorPaneProps) => {
+  const { t } = useTranslation();
+  const parsed = useMemo(() => parseTableDocument(memo.contentMarkdown), [memo.contentMarkdown]);
+  const [title, setTitle] = useState(memo.title ?? "");
+  const [document, setDocument] = useState<TableDocument | null>(parsed);
+  const [selectedViewId, setSelectedViewId] = useState(() => readTableViewSelection(memo.id));
+  const [editing, setEditing] = useState<EditingCell | null>(null);
+  const draftRef = useRef("");
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveFailed, setSaveFailed] = useState(false);
+  const [formOpen, setFormOpen] = useState(false);
+  const [aiAssistantOpen, setAiAssistantOpenState] = useState(readAiSidebarOpen);
+  const setAiSidebarOpen = useCallback((open: boolean) => {
+    setAiAssistantOpenState(open);
+    writeAiSidebarOpen(open);
+  }, []);
+  const handledAiAssistantOpenTokenRef = useRef(aiAssistantOpenToken);
+  const notebookOptions = useMemo(() => getNotebookMoveOptions(notebooks), [notebooks]);
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshingRef = useRef(false);
+  const formQuery = useQuery({
+    queryKey: ["table-form", memo.id],
+    queryFn: () => api.getTableForm(memo.id),
+    enabled: !isLocalMemoId(memo.id),
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+  const formAccepting = formQuery.data?.form?.enabled === true;
+  const [editSessionReady, setEditSessionReady] = useState(false);
+  const memoRef = useRef(memo);
+  const titleRef = useRef(title);
+  const documentRef = useRef(document);
+  const editingRef = useRef(editing);
+  const editSessionRef = useRef<MemoEditSession | null>(null);
+  const pendingUploadIdsRef = useRef(new Set<string>());
+  const [attachmentUploads, setAttachmentUploads] = useState<Map<string, AttachmentUploadState>>(() => new Map());
+  const savingRef = useRef(false);
+  const savedDraftRef = useRef<TableDraft | null>(parsed ? { title: memo.title ?? "", document: parsed } : null);
+  const saveRef = useRef<() => void>(() => undefined);
+  titleRef.current = title;
+  documentRef.current = document;
+  editingRef.current = editing;
+
+  useEffect(() => {
+    // Keep the displayed table and its save base in sync after AI/server edits.
+    // An active local edit must retain its original revision for conflict checks.
+    if (!parsed || dirty || saving || editing || memo.revision < memoRef.current.revision) return;
+    const next = { title: memo.title ?? "", document: parsed };
+    memoRef.current = memo;
+    if (isSameDraft(savedDraftRef.current, next)) return;
+    setTitle(next.title);
+    titleRef.current = next.title;
+    setDocument(parsed);
+    documentRef.current = parsed;
+    savedDraftRef.current = next;
+    setSaveError(null);
+    setSaveFailed(false);
+  }, [dirty, editing, memo, parsed, saving]);
+
+  useEffect(() => {
+    editSessionRef.current = null;
+    setEditSessionReady(false);
+    setSaveError(null);
+    setSaveFailed(false);
+    if (readOnly || !parsed) return;
+    if (isLocalMemoId(memo.id) || isBrowserOffline() || window.edgeeverDesktop?.isAvailable) {
+      editSessionRef.current = createLocalEditSession(memo);
+      setEditSessionReady(true);
+      return;
+    }
+    let cancelled = false;
+    void api.createMemoEditSession(memo.id).then(({ editSession }) => {
+      if (!cancelled) {
+        editSessionRef.current = editSession;
+        setEditSessionReady(true);
+      }
+    }).catch(() => {
+      if (!cancelled) setSaveError(t("structuredTable.editSessionError"));
+    });
+    return () => { cancelled = true; };
+  }, [memo.id, memo.contentHash, memo.revision, parsed, readOnly, t]);
+
+  useEffect(() => {
+    if (handledAiAssistantOpenTokenRef.current === aiAssistantOpenToken) return;
+    handledAiAssistantOpenTokenRef.current = aiAssistantOpenToken;
+    if (readOnly || formOpen) return;
+    setAiSidebarOpen(true);
+    if (dirty) saveRef.current();
+  }, [aiAssistantOpenToken, dirty, formOpen, readOnly, setAiSidebarOpen]);
+
+  const changeDocument = (next: TableDocument) => {
+    setDocument(next);
+    documentRef.current = next;
+    setDirty(next !== savedDraftRef.current?.document || titleRef.current !== savedDraftRef.current?.title);
+    setSaveFailed(false);
+  };
+
+  const commitEditing = (value: string) => {
+    const current = documentRef.current;
+    const cell = editingRef.current;
+    if (!current || !cell) return;
+    changeDocument(updateTableCell(current, cell.recordId, cell.fieldId, value));
+    setEditing(null);
+    editingRef.current = null;
+  };
+
+  const acknowledgeUploads = (saved: TableDocument) => {
+    const pending = pendingUploadIdsRef.current;
+    if (!pending.size) return;
+    const savedIds = listTableAttachmentResourceIds(saved);
+    const current = documentRef.current;
+    const currentIds = current && current !== saved ? listTableAttachmentResourceIds(current) : savedIds;
+    for (const id of acknowledgeTableUploads(pending, savedIds, currentIds)) {
+      void repository.deleteResource(id).catch(() => undefined);
+    }
+  };
+
+  const save = async () => {
+    const currentMemo = memoRef.current;
+    const currentDocument = documentRef.current;
+    const editSession = editSessionRef.current;
+    if (!currentDocument || !editSession || readOnly || savingRef.current) return false;
+    if (editingRef.current) commitEditing(draftRef.current);
+    const nextDocument = documentRef.current;
+    if (!nextDocument) return false;
+    const next = { title: titleRef.current, document: nextDocument };
+    if (isSameDraft(savedDraftRef.current, next)) {
+      acknowledgeUploads(nextDocument);
+      setDirty(false);
+      return true;
+    }
+    savingRef.current = true;
+    setSaving(true);
+    setSaveError(null);
+    setSaveFailed(false);
+    try {
+      const { fallback, markdown } = markdownFor(nextDocument);
+      const result = await repository.updateMemo(currentMemo, {
+        expectedRevision: currentMemo.revision,
+        expectedContentHash: currentMemo.contentHash,
+        editSessionId: editSession.id,
+        title: next.title,
+        contentJson: markdownToDoc(fallback),
+        contentMarkdown: markdown,
+        tags: currentMemo.tags,
+      });
+      memoRef.current = result.memo;
+      savedDraftRef.current = next;
+      acknowledgeUploads(nextDocument);
+      const hasNewChanges = titleRef.current !== next.title || documentRef.current !== next.document;
+      setDirty(hasNewChanges);
+      if (!hasNewChanges) await onSaved(result.memo);
+      return true;
+    } catch (error) {
+      setSaveFailed(true);
+      setSaveError(error instanceof Error ? error.message : t("structuredTable.saveError"));
+      return false;
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
+  saveRef.current = () => { void save(); };
+
+  useEffect(() => {
+    if (readOnly || !dirty || saving || !editSessionReady || saveFailed || editing) return;
+    const timer = window.setTimeout(() => saveRef.current(), EDITOR_LOCAL_SAVE_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [dirty, editSessionReady, editing, readOnly, saveFailed, saving]);
+
+  const views = useMemo(() => document ? getTableViews(document) : [], [document]);
+  const activeView = views.find((view) => view.id === selectedViewId) ?? views[0];
+  const [weekRevision, refreshWeek] = useState(0);
+  const relativeWeek = activeView?.filters.some((filter) => filter.operator === "thisWeek") ?? false;
+  useEffect(() => {
+    if (!relativeWeek) return;
+    const now = new Date();
+    const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + (7 - (now.getDay() + 6) % 7));
+    const timer = window.setTimeout(() => refreshWeek((value) => value + 1), next.getTime() - now.getTime());
+    return () => window.clearTimeout(timer);
+  }, [weekRevision, relativeWeek]);
+  const visibleRecords = useMemo(() => document && activeView
+    ? applyTableView(document, document.records, activeView) : [], [activeView, document, weekRevision]);
+  const selectView = (id: string) => {
+    setSelectedViewId(id);
+    try { window.localStorage.setItem(viewSelectionKey(memo.id), id); } catch { /* device preference only */ }
+  };
+  const commitViews = async (nextViews: NamedTableView[], selected: string) => {
+    const current = documentRef.current;
+    if (!current || readOnly) return false;
+    const next = saveTableViews(current, nextViews);
+    if (current.schemaVersion !== next.schemaVersion
+      && (!window.edgeeverDesktop?.isAvailable || getConfiguredDesktopApiBaseUrl())) {
+      const health = await api.getInstanceHealth().catch(() => null);
+      if (!health) throw new Error(t("structuredTable.views.connectToUpgrade"));
+      if ((health.tableSchemaVersion ?? 0) < TABLE_VIEW_SCHEMA_VERSION) {
+        throw new Error(t("structuredTable.views.upgradeServer"));
+      }
+      if (documentRef.current !== current) throw new Error(t("structuredTable.views.changed"));
+    }
+    changeDocument(next);
+    selectView(selected);
+    return true;
+  };
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [focusedRecordId, setFocusedRecordId] = useState<string | null>(null);
+  const rows = visibleRecords;
+  const rowIndices = useMemo(() => new Map(rows.map((row, index) => [row.id, index])), [rows]);
+  const editingIndex = editing ? rowIndices.get(editing.recordId) : undefined;
+  const focusedIndex = focusedRecordId ? rowIndices.get(focusedRecordId) : undefined;
+  // Unmounting a focused row can silently discard its input or break keyboard navigation.
+  const rangeExtractor = useCallback((range: Range) => {
+    const indices = new Set(defaultRangeExtractor(range));
+    if (editingIndex !== undefined) indices.add(editingIndex);
+    if (focusedIndex !== undefined) indices.add(focusedIndex);
+    return [...indices].sort((left, right) => left - right);
+  }, [editingIndex, focusedIndex]);
+  const rowKey = useCallback((index: number) => rows[index]!.id, [rows]);
+  const rowVirtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => TABLE_ROW_ESTIMATE,
+    overscan: TABLE_ROW_OVERSCAN,
+    getItemKey: rowKey,
+    rangeExtractor,
+    useAnimationFrameWithResizeObserver: true,
+  });
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const fieldWidths = useMemo(() => (document?.fields ?? []).map(
+    (field) => field.type === "attachment" ? TABLE_ATTACHMENT_WIDTH : TABLE_FIELD_WIDTH,
+  ), [document?.fields]);
+  const assistantMarkdown = aiAssistantOpen && document ? markdownFor(document).markdown : memo.contentMarkdown;
+  const assistantLauncher = !readOnly && !aiAssistantOpen ? (
+    <IconTooltip
+      side="left"
+      label={`${t("aiAssistant.open")} (${formatShortcutBinding(shortcutSettings.openAiAssistant)})`}
+    >
+      <Button
+        type="button"
+        variant="outline"
+        size="icon"
+        data-ai-assistant-launcher=""
+        className={`${AI_ASSISTANT_LAUNCHER_POSITION} absolute z-30 size-11 rounded-full border-slate-200 bg-card text-slate-950 shadow-[0_8px_24px_rgba(15,23,42,0.14)] hover:bg-card hover:text-slate-950`}
+        aria-label={t("aiAssistant.open")}
+        onClick={() => {
+          setAiSidebarOpen(true);
+          if (dirty) saveRef.current();
+        }}
+      >
+        <Sparkles className="size-5" strokeWidth={1.75} />
+      </Button>
+    </IconTooltip>
+  ) : null;
+  const assistantSidebar = (
+    <AiSidebarErrorBoundary open={aiAssistantOpen} onOpenChange={setAiSidebarOpen}>
+      <AiSidebar
+        open={aiAssistantOpen}
+        onOpenChange={setAiSidebarOpen}
+        companionAvailable={companionAvailable}
+        contentMarkdown={assistantMarkdown}
+        memoId={memo.id}
+        notebookId={memo.notebookId}
+        notebookTitle={notebookOptions.find((notebook) => notebook.id === memo.notebookId)?.name}
+        noteTitle={title}
+        beforeCompanionApply={async () => {
+          if (dirty && !(await save())) throw new Error("save failed");
+          await beforeCompanionApply?.();
+        }}
+        onCompanionNotesChanged={onCompanionNotesChanged}
+        onOpenCompanionNote={onOpenCompanionNote}
+      />
+    </AiSidebarErrorBoundary>
+  );
+
+  if (!document || !activeView) {
+    return (
+      <div className="relative flex h-full min-h-0 min-w-0 bg-card">
+        <div className="relative flex h-full min-h-0 min-w-0 flex-1 flex-col">
+          <div className="flex items-center gap-2 border-b border-slate-200 px-3 py-2">
+            <Button type="button" variant="ghost" size="sm" onClick={onBackToList}>
+              <ChevronLeft className="h-4 w-4" />
+              {t("structuredTable.back")}
+            </Button>
+          </div>
+          <p className="p-6 text-sm text-slate-500">{t("structuredTable.unreadable")}</p>
+          {assistantLauncher}
+        </div>
+        {assistantSidebar}
+      </div>
+    );
+  }
+
+  const filtered = activeView.filters.length > 0;
+  const countLabel = filtered
+    ? t("structuredTable.recordCountFiltered", { count: visibleRecords.length, total: document.records.length })
+    : t("structuredTable.recordCount", { count: document.records.length });
+  const saveLabel = saveError ? saveError : saving ? t("structuredTable.saving") : dirty ? t("structuredTable.unsaved") : editSessionReady ? t("structuredTable.saved") : "";
+  const fieldLimitReached = document.fields.length >= TABLE_FIELD_LIMIT;
+  const recordLimitReached = document.records.length >= TABLE_RECORD_LIMIT;
+
+  const refreshBlocked = refreshing || saving || dirty || Boolean(editing) || isLocalMemoId(memo.id);
+  const refreshTable = async () => {
+    if (refreshBlocked || refreshingRef.current) return;
+    refreshingRef.current = true;
+    setRefreshing(true);
+    setSaveError(null);
+    try {
+      const latest = (await api.getMemo(memo.id)).memo;
+      if (latest.revision < memoRef.current.revision) return;
+      const next = parseTableDocument(latest.contentMarkdown);
+      if (!next) {
+        setSaveError(t("structuredTable.unreadable"));
+        return;
+      }
+      const nextTitle = latest.title ?? "";
+      setTitle(nextTitle);
+      titleRef.current = nextTitle;
+      setDocument(next);
+      documentRef.current = next;
+      savedDraftRef.current = { title: nextTitle, document: next };
+      setDirty(false);
+      setSaveFailed(false);
+      setEditing(null);
+      editingRef.current = null;
+      memoRef.current = latest;
+      await onSaved(latest).catch(() => undefined);
+    } catch (error) {
+      setSaveError(error instanceof Error && error.message ? error.message : t("structuredTable.refreshError"));
+    } finally {
+      refreshingRef.current = false;
+      setRefreshing(false);
+    }
+  };
+
+  const renderRecordCell = (field: TableField, record: TableRecord) => (
+    <RecordCell
+      document={document}
+      field={field}
+      record={record}
+      active={editing?.recordId === record.id && editing.fieldId === field.id}
+      readOnly={readOnly}
+      memoId={memo.id}
+      repository={repository}
+      onAdd={(attachment) => {
+        const current = documentRef.current;
+        const rowRecord = current?.records.find((item) => item.id === record.id);
+        const existing = attachmentItems(rowRecord?.cells[field.id] ?? null);
+        if (!current || !rowRecord || !current.fields.some((candidate) => candidate.id === field.id && candidate.type === "attachment")
+          || existing.length >= TABLE_ATTACHMENT_LIMIT || existing.some((item) => item.resourceId === attachment.resourceId)) return false;
+        changeDocument(updateTableCell(current, record.id, field.id, [...existing, attachment]));
+        return true;
+      }}
+      onRemove={(resourceId) => {
+        const current = documentRef.current;
+        const rowRecord = current?.records.find((item) => item.id === record.id);
+        if (!current || !rowRecord) return;
+        const next = updateTableCell(current, record.id, field.id,
+          attachmentItems(rowRecord.cells[field.id] ?? null).filter((item) => item.resourceId !== resourceId));
+        changeDocument(next);
+        // The active snapshot may still need this file. Its acknowledgement
+        // will either transfer ownership or retire the abandoned upload.
+        if (!savingRef.current && pendingUploadIdsRef.current.has(resourceId)
+          && !listTableAttachmentResourceIds(next).has(resourceId)) {
+          pendingUploadIdsRef.current.delete(resourceId);
+          void repository.deleteResource(resourceId).catch(() => undefined);
+        }
+      }}
+      onUploaded={(resourceId) => pendingUploadIdsRef.current.add(resourceId)}
+      uploadState={field.type === "attachment" ? attachmentUploads.get(attachmentUploadKey(record.id, field.id)) : undefined}
+      onUploadState={(state) => {
+        const key = attachmentUploadKey(record.id, field.id);
+        setAttachmentUploads((current) => {
+          const next = new Map(current);
+          if (state === undefined) next.delete(key);
+          else next.set(key, state);
+          return next;
+        });
+      }}
+      onEdit={(cell) => {
+        editingRef.current = cell;
+        if (cell) draftRef.current = displayCell(field, record.cells[field.id] ?? null);
+        setEditing(cell);
+      }}
+      onCommit={commitEditing}
+      onDraft={(value) => { draftRef.current = value; }}
+      onChange={changeDocument}
+    />
+  );
+
+  const renderRecordActions = (recordId: string) => (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          aria-label={t("structuredTable.deleteRecord")}
+          disabled={readOnly}
+          onClick={() => changeDocument(removeTableRecord(document, recordId))}
+        >
+          <Trash2 className="h-4 w-4" />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{t("structuredTable.deleteRecord")}</TooltipContent>
+    </Tooltip>
+  );
+
+  const exportCsv = () => {
+    const blob = new Blob([tableDocumentToCsv(document, visibleRecords)], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = window.document.createElement("a");
+    const fileName = (title.trim() || t("structuredTable.name")).replace(/[\\/:*?"<>|]/g, "-").slice(0, 80);
+    link.href = url;
+    link.download = `${fileName}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="relative flex h-full min-h-0 min-w-0 overflow-clip bg-card">
+    <div className="relative flex h-full min-h-0 min-w-0 flex-1 flex-col">
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 px-3 py-2">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button type="button" variant="ghost" size="icon" className="lg:hidden" aria-label={t("structuredTable.back")} onClick={onBackToList}>
+              <ChevronLeft className="h-4 w-4" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{t("structuredTable.back")}</TooltipContent>
+        </Tooltip>
+        <Table2 className="h-4 w-4 text-slate-900" aria-hidden="true" />
+        <div className="min-w-0 flex-1">
+          <MemoTitleInput
+            ariaLabel={t("structuredTable.title")}
+            placeholder={t("structuredTable.title")}
+            readOnly={readOnly}
+            value={title}
+            onValueChange={(value) => {
+              setTitle(value);
+              titleRef.current = value;
+              if (documentRef.current) setDirty(value !== savedDraftRef.current?.title || documentRef.current !== savedDraftRef.current?.document);
+            }}
+          />
+        </div>
+        <span className="text-xs text-slate-500">{countLabel}</span>
+        {saveLabel ? <span className={saveError ? "text-xs text-rose-600" : "text-xs text-slate-400"}>{saveLabel}</span> : null}
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className="inline-flex">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={refreshBlocked}
+                aria-label={t("structuredTable.refresh")}
+                onClick={() => { void refreshTable(); }}
+              >
+                <RefreshCw className={refreshing ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
+                {t("structuredTable.refresh")}
+              </Button>
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>{t(dirty || editing ? "structuredTable.unsaved" : "structuredTable.refreshTooltip")}</TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={readOnly}
+              className={formAccepting ? "border-slate-900 bg-slate-100 text-slate-950 hover:bg-slate-200" : undefined}
+              onClick={() => setFormOpen(true)}
+            >
+              <Form className="h-4 w-4" />
+              {t(formAccepting ? "structuredTable.formLive" : "structuredTable.openForm")}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{t(formAccepting ? "structuredTable.formLiveTooltip" : "structuredTable.openFormTooltip")}</TooltipContent>
+        </Tooltip>
+        <Button type="button" variant="outline" size="sm" onClick={exportCsv}>
+          <Download className="h-4 w-4" />
+          {t("structuredTable.exportCsv")}
+        </Button>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={readOnly || fieldLimitReached}
+              aria-label={fieldLimitReached ? t("structuredTable.fieldLimit") : t("structuredTable.addField")}
+              onClick={() => changeDocument(addTableField(document, {
+                id: createTableId("fld"),
+                name: t("structuredTable.newField", { index: document.fields.length + 1 }),
+                type: "text",
+              }))}
+            >
+              <Plus className="h-4 w-4" />
+              {t("structuredTable.addField")}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{fieldLimitReached ? t("structuredTable.fieldLimit") : t("structuredTable.addField")}</TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="solid"
+              size="sm"
+              disabled={readOnly || recordLimitReached}
+              aria-label={recordLimitReached ? t("structuredTable.recordLimit") : t("structuredTable.addRecord")}
+              onClick={() => changeDocument(addTableRecord(document))}
+            >
+              <Plus className="h-4 w-4" />
+              {t("structuredTable.addRecord")}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{recordLimitReached ? t("structuredTable.recordLimit") : t("structuredTable.addRecord")}</TooltipContent>
+        </Tooltip>
+      </div>
+      <TableViewControls fields={document.fields} views={views} active={activeView} readOnly={readOnly}
+        onSelect={selectView} onCommit={commitViews} />
+      <TableFormDialog
+        memoId={memo.id}
+        memoTitle={title}
+        fields={document.fields}
+        open={formOpen}
+        onOpenChange={setFormOpen}
+      />
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto">
+        <table
+          className="min-w-full table-fixed border-separate border-spacing-0"
+          style={{ width: fieldWidths.reduce((sum, width) => sum + width, TABLE_ACTION_WIDTH) }}
+          aria-rowcount={rows.length + 1}
+        >
+          <colgroup>
+            {document.fields.map((field, index) => <col key={field.id} style={{ width: fieldWidths[index] }} />)}
+            <col style={{ width: TABLE_ACTION_WIDTH }} />
+          </colgroup>
+          <thead className="sticky top-0 z-10 bg-card">
+            <tr>
+              {document.fields.map((field) => (
+                <th key={field.id} scope="col" className="border-b border-slate-200 bg-muted/40 px-2 py-1 text-left font-medium">
+                  <FieldHeader document={document} field={field} readOnly={readOnly} onChange={changeDocument} />
+                </th>
+              ))}
+              <th scope="col" className="border-b border-slate-200 bg-muted/40" />
+            </tr>
+          </thead>
+          <tbody
+            onFocus={(event) => {
+              setFocusedRecordId(event.target.closest<HTMLTableRowElement>("tr[data-record-id]")?.dataset.recordId ?? null);
+            }}
+            onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget)) setFocusedRecordId(null);
+            }}
+          >
+            {virtualRows.map((item, index) => {
+              const row = rows[item.index]!;
+              return (
+                <Fragment key={item.key}>
+                  <VirtualRowGap height={item.start - (virtualRows[index - 1]?.end ?? 0)} columns={fieldWidths.length + 1} />
+                  <tr
+                    ref={rowVirtualizer.measureElement}
+                    data-index={item.index}
+                    data-record-id={row.id}
+                    aria-rowindex={item.index + 2}
+                    className="hover:bg-muted/25"
+                  >
+                    {document.fields.map((field) => (
+                      <td key={field.id} className="border-b border-border/70 px-2 py-1 align-top">
+                        {renderRecordCell(field, row)}
+                      </td>
+                    ))}
+                    <td className="border-b border-border/70 px-2 py-1 align-top">{renderRecordActions(row.id)}</td>
+                  </tr>
+                </Fragment>
+              );
+            })}
+            <VirtualRowGap
+              height={rowVirtualizer.getTotalSize() - (virtualRows.at(-1)?.end ?? 0)}
+              columns={fieldWidths.length + 1}
+            />
+          </tbody>
+        </table>
+        {visibleRecords.length === 0 ? (
+          <p className="px-4 py-8 text-sm text-slate-500">{filtered ? t("structuredTable.noMatches") : t("structuredTable.empty")}</p>
+        ) : null}
+      </div>
+      {assistantLauncher}
+    </div>
+    {assistantSidebar}
+    </div>
+  );
+};
+
+export default TableEditorPane;

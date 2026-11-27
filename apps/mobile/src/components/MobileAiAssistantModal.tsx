@@ -5,23 +5,36 @@ import {
   AI_TARGET_LANGUAGES,
   AI_TONES,
   AI_WHOLE_NOTE_ACTIONS,
+  buildAiAssistantLastActionPreference,
   getDefaultAiTargetLanguage,
   promptAllowsAppend,
   promptAllowsReplace,
   promptNeedsTargetLanguage,
   promptNeedsTone,
+  resolveAiAssistantOpenAction,
   type AiAction,
+  type AiAssistantLastActionPreference,
   type AiTargetLanguage,
   type AiTone,
   type MemoDetail,
 } from "@edgeever/shared";
+import {
+  aiDraftIncompleteReason,
+  failAiDraftCompletion,
+  formatAiPartList,
+  startAiDraftCompletion,
+  stopAiDraftCompletion,
+  trackAiDraftEvent,
+  type AiDraftCompletion,
+} from "@edgeever/shared/ai-generation";
 import * as Clipboard from "expo-clipboard";
 import { Modal, ScrollView, StyleSheet, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Check, ChevronDown, Copy, RefreshCw, Sparkles, Square, X } from "./icons";
 import { Alert, Pressable, Text, TextInput } from "./LocalizedText";
-import { useMobileLocale } from "../lib/mobile-locale";
+import { useMobileLocale, getMobileCatalog } from "../lib/mobile-locale";
 import { useMobileTheme } from "../lib/mobile-theme";
+import { readMobileAiAssistantLastAction, writeMobileAiAssistantLastAction } from "../lib/preferences";
 import { useSession } from "../lib/session";
 
 type AssistantAction = AiAction;
@@ -48,7 +61,6 @@ export const MobileAiAssistantModal = ({
   const { resolvedLocale } = useMobileLocale();
   const { resolvedTheme } = useMobileTheme();
   const dark = resolvedTheme === "dark";
-  const tr = (zh: string, en: string) => resolvedLocale === "en-US" ? en : zh;
   const [action, setAction] = useState<AssistantAction>("summarize");
   const [selectedPromptId, setSelectedPromptId] = useState<string | null>(null);
   const [targetLanguage, setTargetLanguage] = useState<TargetLanguage>(() => getDefaultAiTargetLanguage(resolvedLocale));
@@ -57,10 +69,18 @@ export const MobileAiAssistantModal = ({
   const [refineInstruction, setRefineInstruction] = useState("");
   const [output, setOutput] = useState("");
   const [error, setError] = useState<string | null>(null);
+  // Whether the current draft finished cleanly; any other draft must not replace the note (#652).
+  const [completion, setCompletion] = useState<AiDraftCompletion>(startAiDraftCompletion);
+  const incomplete = aiDraftIncompleteReason(completion);
+  // The part a long run is working on (#652); `null` for a single request.
+  const [progress, setProgress] = useState<{ part: number; parts: number } | null>(null);
   const [generating, setGenerating] = useState(false);
   const [applying, setApplying] = useState(false);
   const [picker, setPicker] = useState<"action" | "language" | "tone" | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
+  const storedPreferenceRef = useRef<AiAssistantLastActionPreference | null>(null);
+  const [sessionReady, setSessionReady] = useState(false);
+  const [initializedForOpen, setInitializedForOpen] = useState(false);
   const promptsQuery = useQuery({
     queryKey: ["ai-prompts", resolvedLocale],
     queryFn: async () => (await client!.listAiPrompts(resolvedLocale)).prompts,
@@ -74,71 +94,55 @@ export const MobileAiAssistantModal = ({
   const resultMode = selectedPrompt?.resultMode
     ?? (["summarize", "extract-key-points", "extract-todos", "continue-writing"].includes(action) ? "append" : "both");
 
-  const labels: Record<AssistantAction, string> = {
-    summarize: tr("总结", "Summarize"),
-    "extract-key-points": tr("提炼要点", "Key points"),
-    "extract-todos": tr("提取待办", "Extract tasks"),
-    "rewrite-proofread": tr("转为小红书风格", "Convert to Xiaohongshu style"),
-    "improve-writing": tr("改进写作", "Improve writing"),
-    "fix-spelling-grammar": tr("修正拼写与语法", "Fix spelling & grammar"),
-    "make-shorter": tr("精炼表达", "Make concise"),
-    "make-longer": tr("扩写内容", "Make longer"),
-    "simplify-language": tr("转为推特风格", "Convert to X (Twitter) style"),
-    "change-tone": tr("调整语气", "Change tone"),
-    translate: tr("翻译", "Translate"),
-    "continue-writing": tr("继续写作", "Continue writing"),
-    custom: tr("自定义指令", "Custom prompt"),
-  };
+  const labels: Record<AssistantAction, string> = getMobileCatalog(resolvedLocale).aiAssistant.actions;
 
-  const languageLabels: Record<TargetLanguage, string> = {
-    en: tr("英语", "English"),
-    "zh-CN": tr("简体中文", "Simplified Chinese"),
-    "zh-TW": tr("繁体中文", "Traditional Chinese"),
-    ja: tr("日语", "Japanese"),
-    ko: tr("韩语", "Korean"),
-    es: tr("西班牙语", "Spanish"),
-    fr: tr("法语", "French"),
-    de: tr("德语", "German"),
-    pt: tr("葡萄牙语", "Portuguese"),
-  };
+  const languageLabels: Record<TargetLanguage, string> = getMobileCatalog(resolvedLocale).aiAssistant.targetLanguages;
 
-  const toneLabels: Record<Tone, string> = {
-    professional: tr("专业", "Professional"),
-    friendly: tr("友好", "Friendly"),
-    casual: tr("轻松", "Casual"),
-    direct: tr("直接", "Direct"),
-  };
+  const toneLabels: Record<Tone, string> = getMobileCatalog(resolvedLocale).aiAssistant.tones;
 
   useEffect(() => () => controllerRef.current?.abort(), []);
   useEffect(() => {
-    if (visible) {
-      controllerRef.current?.abort();
-      setAction("summarize");
-      setSelectedPromptId(null);
-      setTargetLanguage(getDefaultAiTargetLanguage(resolvedLocale));
-      setTone("professional");
-      setCustomInstruction("");
-      setRefineInstruction("");
-      setOutput("");
-      setError(null);
-      setGenerating(false);
-      setApplying(false);
-      setPicker(null);
-    } else {
+    if (!visible) {
       controllerRef.current?.abort();
       setPicker(null);
+      setSessionReady(false);
+      setInitializedForOpen(false);
+      return;
     }
-  }, [memo.id, resolvedLocale, visible]);
-  useEffect(() => {
-    setTargetLanguage(getDefaultAiTargetLanguage(resolvedLocale));
-  }, [resolvedLocale]);
+    controllerRef.current?.abort();
+    setCustomInstruction("");
+    setRefineInstruction("");
+    setOutput("");
+    setError(null);
+    setGenerating(false);
+    setApplying(false);
+    setPicker(null);
+    setSessionReady(false);
+    setInitializedForOpen(false);
+    let cancelled = false;
+    void readMobileAiAssistantLastAction("wholeNote").then((preference) => {
+      if (cancelled) return;
+      storedPreferenceRef.current = preference;
+      setSessionReady(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [memo.id, visible]);
 
   useEffect(() => {
-    if (!visible || selectedPromptId || prompts.length === 0) return;
-    const preferred = prompts.find((prompt) => prompt.seedKey === "summarize") ?? prompts[0];
-    setSelectedPromptId(preferred.id);
-    setAction(preferred.action);
-  }, [prompts, selectedPromptId, visible]);
+    if (!visible || !sessionReady || initializedForOpen || promptsQuery.isLoading) return;
+    const resolved = resolveAiAssistantOpenAction({
+      hasSelection: false,
+      preference: storedPreferenceRef.current,
+      prompts,
+    });
+    setSelectedPromptId(resolved.selectedPromptId);
+    setAction(resolved.action);
+    setTargetLanguage(resolved.targetLanguage ?? getDefaultAiTargetLanguage(resolvedLocale));
+    setTone(resolved.tone ?? "professional");
+    setInitializedForOpen(true);
+  }, [initializedForOpen, prompts, promptsQuery.isLoading, resolvedLocale, sessionReady, visible]);
 
   const buildRequest = (source: string, refinement?: string) => {
     const base = {
@@ -157,28 +161,62 @@ export const MobileAiAssistantModal = ({
     };
   };
 
+  const persistLastAction = (
+    nextAction: AssistantAction,
+    nextPromptId: string | null,
+    nextLanguage = targetLanguage,
+    nextTone = tone,
+  ) => {
+    const prompt = nextPromptId ? prompts.find((item) => item.id === nextPromptId) : null;
+    void writeMobileAiAssistantLastAction("wholeNote", buildAiAssistantLastActionPreference({
+      action: nextAction,
+      promptId: nextPromptId,
+      seedKey: prompt?.seedKey ?? null,
+      targetLanguage: nextLanguage,
+      tone: nextTone,
+    }));
+  };
+
   const generate = async (source = memo.contentMarkdown, refinement?: string) => {
     if (!client || (!selectedPrompt && action === "custom" && !customInstruction.trim() && !refinement?.trim())) return;
+    if (!refinement?.trim()) persistLastAction(action, selectedPromptId);
     controllerRef.current?.abort();
     const controller = new AbortController();
     controllerRef.current = controller;
     setOutput("");
     setError(null);
+    setCompletion(startAiDraftCompletion());
+    setProgress(null);
     setGenerating(true);
     try {
       await client.streamAiGeneration(buildRequest(source, refinement), {
         signal: controller.signal,
         onEvent: (event) => {
+          if (controllerRef.current !== controller) return;
           if (event.type === "text-delta") setOutput((current) => current + event.text);
-          if (event.type === "error") setError(event.message);
+          if (event.type === "text-reset") setOutput(event.text);
+          if (event.type === "progress") setProgress({ part: event.part, parts: event.parts });
+          // An interrupted stream is explained by the incomplete notice instead.
+          if (event.type === "error" && event.code !== "ai_stream_interrupted") setError(event.message);
+          setCompletion((current) => trackAiDraftEvent(current, event));
         },
       });
+      if (controller.signal.aborted && controllerRef.current === controller) setCompletion(stopAiDraftCompletion);
     } catch (caught) {
-      if (controller.signal.aborted) return;
+      // A request replaced by a newer one must not mark the newer draft.
+      if (controllerRef.current !== controller) return;
+      if (controller.signal.aborted) {
+        setCompletion(stopAiDraftCompletion);
+        return;
+      }
+      // A connection that drops after some text keeps that text as an incomplete draft.
+      setCompletion(failAiDraftCompletion);
       setError(
-        caught instanceof ApiRequestError && caught.code === "ai_not_configured"
-          ? tr("请先在 Web 或桌面端的“AI 集成”中配置模型。", "Configure a model in AI Integrations on the web or desktop app first.")
-          : caught instanceof Error ? caught.message : tr("AI 生成失败。", "AI generation failed.")
+        caught instanceof ApiRequestError && caught.code === "ai_input_too_long"
+          ? getMobileCatalog(resolvedLocale).mobile.ai.inputTooLong
+          : caught instanceof ApiRequestError && caught.code === "ai_not_configured"
+            ? getMobileCatalog(resolvedLocale).mobile.ai.modelNotConfigured
+            : caught instanceof Error ? caught.message : getMobileCatalog(resolvedLocale).mobile.ai.generationFailed
       );
     } finally {
       if (controllerRef.current === controller) {
@@ -198,14 +236,15 @@ export const MobileAiAssistantModal = ({
 
   const apply = async (mode: "append" | "replace") => {
     if (!output || applying) return;
+    if (mode === "replace" && incomplete) return;
     setApplying(true);
     setError(null);
     try {
       await onApply(output, mode);
-      Alert.alert(tr("已更新笔记", "Note updated"));
+      Alert.alert(getMobileCatalog(resolvedLocale).mobile.ai.noteUpdated);
       onClose();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : tr("更新笔记失败。", "Could not update the note."));
+      setError(caught instanceof Error ? caught.message : getMobileCatalog(resolvedLocale).mobile.ai.noteUpdateFailed);
     } finally {
       setApplying(false);
     }
@@ -248,14 +287,21 @@ export const MobileAiAssistantModal = ({
       controllerRef.current?.abort();
       const promptId = value.startsWith(PROMPT_PREFIX) ? value.slice(PROMPT_PREFIX.length) : null;
       const prompt = promptId ? prompts.find((item) => item.id === promptId) : null;
-      setSelectedPromptId(prompt?.id ?? null);
-      setAction(prompt?.action ?? (value as AssistantAction));
+      const nextAction = prompt?.action ?? (value as AssistantAction);
+      const nextPromptId = prompt?.id ?? null;
+      setSelectedPromptId(nextPromptId);
+      setAction(nextAction);
+      persistLastAction(nextAction, nextPromptId);
       setOutput("");
       setError(null);
     } else if (picker === "language") {
-      setTargetLanguage(value as TargetLanguage);
+      const nextLanguage = value as TargetLanguage;
+      setTargetLanguage(nextLanguage);
+      persistLastAction(action, selectedPromptId, nextLanguage);
     } else if (picker === "tone") {
-      setTone(value as Tone);
+      const nextTone = value as Tone;
+      setTone(nextTone);
+      persistLastAction(action, selectedPromptId, targetLanguage, nextTone);
     }
     setPicker(null);
   };
@@ -266,27 +312,27 @@ export const MobileAiAssistantModal = ({
         <View style={[styles.header, { borderBottomColor: border }]}>
           <View style={styles.titleRow}>
             <Sparkles color="#16A06E" size={20} />
-            <Text style={[styles.title, { color: foreground }]}>{tr("AI 笔记助手", "AI note assistant")}</Text>
+            <Text style={[styles.title, { color: foreground }]}>{getMobileCatalog(resolvedLocale).aiAssistant.title}</Text>
           </View>
-          <Pressable accessibilityLabel={tr("关闭", "Close")} accessibilityRole="button" onPress={onClose} style={styles.iconButton}>
+          <Pressable accessibilityLabel={getMobileCatalog(resolvedLocale).common.close} accessibilityRole="button" onPress={onClose} style={styles.iconButton}>
             <X color={muted} size={22} />
           </Pressable>
         </View>
         <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
           <Text style={[styles.description, { color: muted }]}>
-            {tr("选择 AI 要做的事。输出只会作为草稿，确认后才会修改笔记。", "Choose what AI should do. Output remains a draft until you apply it.")}
+            {getMobileCatalog(resolvedLocale).mobile.ai.intro}
           </Text>
-          {selectField(tr("处理方式", "Action"), selectedPrompt?.name ?? labels[action], () => setPicker("action"))}
-          {promptNeedsTargetLanguage(parameterKind) ? selectField(tr("目标语言", "Target language"), languageLabels[targetLanguage], () => setPicker("language")) : null}
-          {promptNeedsTone(parameterKind) ? selectField(tr("语气", "Tone"), toneLabels[tone], () => setPicker("tone")) : null}
+          {selectField(getMobileCatalog(resolvedLocale).aiAssistant.actionLabel, selectedPrompt?.name ?? labels[action], () => setPicker("action"))}
+          {promptNeedsTargetLanguage(parameterKind) ? selectField(getMobileCatalog(resolvedLocale).aiAssistant.targetLanguage, languageLabels[targetLanguage], () => setPicker("language")) : null}
+          {promptNeedsTone(parameterKind) ? selectField(getMobileCatalog(resolvedLocale).aiAssistant.tone, toneLabels[tone], () => setPicker("tone")) : null}
           {!selectedPrompt && action === "custom" ? (
             <View style={styles.field}>
-              <Text style={[styles.fieldLabel, { color: foreground }]}>{tr("告诉 AI 你想怎么处理", "Tell AI what to do")}</Text>
+              <Text style={[styles.fieldLabel, { color: foreground }]}>{getMobileCatalog(resolvedLocale).aiAssistant.customInstruction}</Text>
               <TextInput
                 maxLength={2000}
                 multiline
                 onChangeText={setCustomInstruction}
-                placeholder={tr("例如：改成适合周报的结构，保留所有数据", "For example: Restructure this for a weekly report and keep all data")}
+                placeholder={getMobileCatalog(resolvedLocale).mobile.ai.instructionPlaceholder}
                 placeholderTextColor={muted}
                 style={[styles.instructionInput, { borderColor: border, color: foreground, backgroundColor: surface }]}
                 value={customInstruction}
@@ -294,33 +340,52 @@ export const MobileAiAssistantModal = ({
             </View>
           ) : null}
           <View style={styles.resultHeader}>
-            <Text style={[styles.fieldLabel, { color: foreground }]}>{tr("AI 草稿", "AI draft")}</Text>
-            {generating ? <Text style={styles.streaming}>{tr("生成中…", "Generating…")}</Text> : null}
+            <Text style={[styles.fieldLabel, { color: foreground }]}>{getMobileCatalog(resolvedLocale).mobile.ai.draft}</Text>
+            {generating ? <Text style={styles.streaming}>{getMobileCatalog(resolvedLocale).mobile.ai.generating}</Text> : null}
           </View>
           <View style={[styles.result, { borderColor: border, backgroundColor: mutedSurface }]}>
             <Text selectable style={[styles.resultText, { color: output ? foreground : muted }]}>
-              {output || tr("生成的草稿会显示在这里。", "The generated draft will appear here.")}
+              {output || getMobileCatalog(resolvedLocale).mobile.ai.draftPlaceholder}
             </Text>
           </View>
           {output && !generating ? (
             <View style={styles.field}>
-              <Text style={[styles.fieldLabel, { color: foreground }]}>{tr("继续调整", "Refine result")}</Text>
+              <Text style={[styles.fieldLabel, { color: foreground }]}>{getMobileCatalog(resolvedLocale).mobile.ai.refineResult}</Text>
               <View style={styles.refineRow}>
                 <TextInput
                   maxLength={2000}
                   onChangeText={setRefineInstruction}
                   onSubmitEditing={refine}
-                  placeholder={tr("例如：再简洁一点", "For example: Make it more concise")}
+                  placeholder={getMobileCatalog(resolvedLocale).mobile.ai.refinePlaceholder}
                   placeholderTextColor={muted}
                   returnKeyType="send"
                   style={[styles.refineInput, { borderColor: border, color: foreground, backgroundColor: surface }]}
                   value={refineInstruction}
                 />
                 <Pressable disabled={!refineInstruction.trim()} onPress={refine} style={[styles.refineButton, !refineInstruction.trim() && styles.disabled]}>
-                  <Text style={styles.refineButtonText}>{tr("调整", "Refine")}</Text>
+                  <Text style={styles.refineButtonText}>{getMobileCatalog(resolvedLocale).aiAssistant.refineAction}</Text>
                 </Pressable>
               </View>
             </View>
+          ) : null}
+          {generating && progress ? (
+            <Text accessibilityLiveRegion="polite" style={[styles.fieldLabel, { color: muted }]}>
+              {getMobileCatalog(resolvedLocale).mobile.ai.progressPart
+                .replace("{{part}}", String(progress.part))
+                .replace("{{parts}}", String(progress.parts))}
+            </Text>
+          ) : null}
+          {incomplete && output && !generating ? (
+            <Text accessibilityRole="alert" style={styles.warning}>
+              {incomplete === "truncated" && completion.incompleteParts.length
+                ? getMobileCatalog(resolvedLocale).mobile.ai.incompleteParts
+                  .replace("{{parts}}", formatAiPartList(completion.incompleteParts, resolvedLocale))
+                : incomplete === "truncated"
+                ? getMobileCatalog(resolvedLocale).mobile.ai.incompleteTruncated
+                : incomplete === "stopped"
+                  ? getMobileCatalog(resolvedLocale).mobile.ai.incompleteStopped
+                  : getMobileCatalog(resolvedLocale).mobile.ai.incompleteInterrupted}
+            </Text>
           ) : null}
           {error ? <Text style={styles.error}>{error}</Text> : null}
         </ScrollView>
@@ -328,28 +393,28 @@ export const MobileAiAssistantModal = ({
           <View style={styles.footerRow}>
             <Pressable disabled={!output || generating} onPress={() => void Clipboard.setStringAsync(output)} style={[styles.secondaryButton, { borderColor: border }, (!output || generating) && styles.disabled]}>
               <Copy color={foreground} size={16} />
-              <Text style={[styles.secondaryText, { color: foreground }]}>{tr("复制", "Copy")}</Text>
+              <Text style={[styles.secondaryText, { color: foreground }]}>{getMobileCatalog(resolvedLocale).mobile.ai.copy}</Text>
             </Pressable>
             {promptAllowsAppend(resultMode) ? (
               <Pressable disabled={!output || generating || applying} onPress={() => void apply("append")} style={[styles.secondaryButton, { borderColor: border }, (!output || generating || applying) && styles.disabled]}>
-                <Text style={[styles.secondaryText, { color: foreground }]}>{tr("追加", "Append")}</Text>
+                <Text style={[styles.secondaryText, { color: foreground }]}>{getMobileCatalog(resolvedLocale).mobile.ai.append}</Text>
               </Pressable>
             ) : null}
             {promptAllowsReplace(resultMode) ? (
-              <Pressable disabled={!output || generating || applying} onPress={() => void apply("replace")} style={[styles.secondaryButton, { borderColor: border }, (!output || generating || applying) && styles.disabled]}>
-                <Text style={[styles.secondaryText, { color: foreground }]}>{tr("替换", "Replace")}</Text>
+              <Pressable disabled={!output || generating || applying || Boolean(incomplete)} onPress={() => void apply("replace")} style={[styles.secondaryButton, { borderColor: border }, (!output || generating || applying || Boolean(incomplete)) && styles.disabled]}>
+                <Text style={[styles.secondaryText, { color: foreground }]}>{getMobileCatalog(resolvedLocale).mobile.ai.replace}</Text>
               </Pressable>
             ) : null}
           </View>
           {generating ? (
             <Pressable onPress={() => controllerRef.current?.abort()} style={styles.primaryButton}>
               <Square color="#ffffff" size={14} />
-              <Text style={styles.primaryText}>{tr("停止", "Stop")}</Text>
+              <Text style={styles.primaryText}>{getMobileCatalog(resolvedLocale).aiAssistant.stop}</Text>
             </Pressable>
           ) : (
             <Pressable disabled={actionDisabled} onPress={() => void generate()} style={[styles.primaryButton, actionDisabled && styles.disabled]}>
               {output ? <RefreshCw color="#ffffff" size={16} /> : null}
-              <Text style={styles.primaryText}>{output ? tr("重新生成", "Regenerate") : tr("生成", "Generate")}</Text>
+              <Text style={styles.primaryText}>{output ? getMobileCatalog(resolvedLocale).mobile.ai.regenerate : getMobileCatalog(resolvedLocale).aiAssistant.generate}</Text>
             </Pressable>
           )}
         </View>
@@ -357,7 +422,7 @@ export const MobileAiAssistantModal = ({
           <Pressable onPress={() => setPicker(null)} style={styles.pickerBackdrop}>
             <View style={[styles.pickerSheet, { backgroundColor: surface }]}>
               <Text style={[styles.pickerTitle, { color: foreground }]}>
-                {picker === "action" ? tr("选择处理方式", "Choose an action") : picker === "language" ? tr("选择目标语言", "Choose target language") : tr("选择语气", "Choose tone")}
+                {picker === "action" ? getMobileCatalog(resolvedLocale).mobile.ai.chooseAction : picker === "language" ? getMobileCatalog(resolvedLocale).mobile.ai.chooseTargetLanguage : getMobileCatalog(resolvedLocale).mobile.ai.chooseTone}
               </Text>
               <ScrollView style={styles.pickerScroll}>
                 {pickerOptions.map((option) => (
@@ -397,6 +462,7 @@ const styles = StyleSheet.create({
   refineButton: { height: 44, paddingHorizontal: 14, borderRadius: 9, backgroundColor: "#16A06E", alignItems: "center", justifyContent: "center" },
   refineButtonText: { color: "#ffffff", fontSize: 14, fontWeight: "700" },
   error: { color: "#be123c", fontSize: 13, lineHeight: 19 },
+  warning: { color: "#b45309", fontSize: 13, lineHeight: 19 },
   footer: { padding: 12, gap: 10, borderTopWidth: StyleSheet.hairlineWidth },
   footerRow: { flexDirection: "row", gap: 8 },
   secondaryButton: { minHeight: 40, flex: 1, flexDirection: "row", gap: 6, borderWidth: 1, borderRadius: 9, alignItems: "center", justifyContent: "center" },

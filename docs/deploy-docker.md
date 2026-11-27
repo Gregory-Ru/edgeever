@@ -1,7 +1,7 @@
 # Deploy EdgeEver with Docker
 
 EdgeEver uses the same web application, Hono routes, services, authentication,
-OpenAPI document, MCP implementation, and append-only migrations on Cloudflare
+MCP implementation, and append-only migrations on Cloudflare
 and Docker. Only the thin runtime and infrastructure adapters differ: Docker
 uses Bun with SQLite and local files (or S3-compatible object storage), while
 Cloudflare uses Workers with D1 and R2.
@@ -10,6 +10,11 @@ Cloudflare uses Workers with D1 and R2.
 
 - Docker Engine 24 or later with Docker Compose v2.
 - An `amd64` or `arm64` Linux host.
+- Linux kernel 5.6 or later. Older kernels are outside the formally supported
+  Docker environment because Bun may fail to resolve container dependencies
+  there. The installer warns without blocking installation; if startup reports
+  `EISDIR reading .../node_modules/...`, upgrade the host OS or kernel before
+  changing `/data` permissions or replacing application data.
 - A reverse proxy with HTTPS when the instance is reachable outside a trusted
   local network.
 
@@ -25,12 +30,6 @@ The installer creates `~/edgeever`, generates an administrator password, pulls
 `latest`, starts the container, and waits for it to become healthy. Run the same
 command again to upgrade without replacing the password or `/data` volume. The
 installer and Compose configuration use the official GHCR image.
-
-Some network environments in mainland China may experience slow connections or
-timeouts when accessing GHCR. If the image cannot be pulled normally, configure
-an available network proxy or a trusted registry mirror before deployment.
-Users are responsible for evaluating the availability and security of
-third-party network and registry services.
 
 By default, the installer schedules `~/edgeever/update.sh` with the current
 user's crontab at 04:17 server time every day. The updater refreshes the Compose
@@ -70,8 +69,9 @@ Compose creates one named volume. Everything that must survive a container
 replacement is under `/data`:
 
 ```text
-/data/edgeever.sqlite       SQLite database
-/data/resources/            local images and attachments
+/data/edgeever.sqlite            SQLite database
+/data/edgeever-secrets.json      credential encryption secret
+/data/resources/                 local images and attachments
 ```
 
 The image runs as the non-root `bun` user (UID/GID `1000`). If a NAS requires
@@ -94,13 +94,13 @@ Common environment variables:
 | `EDGE_EVER_AUTH_PASSWORD_HASH`         | none    | PBKDF2 hash alternative to the plaintext bootstrap password |
 | `EDGE_EVER_SESSION_TTL_DAYS`           | `400`   | Login session lifetime                                      |
 | `EDGE_EVER_IDLE_TIMEOUT_SECONDS`       | `120`   | Bun streaming idle timeout, from 10 to 255 seconds          |
-| `EDGE_EVER_STORAGE_ENCRYPTION_KEY`     | none    | Encrypts saved external object-storage credentials          |
-| `EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY` | derived | Optional independent AI credential encryption key           |
+| `EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY` | persisted on `/data` | Optional independent AI credential encryption key. If unset, Docker stores the authentication secret or a generated key in `/data/edgeever-secrets.json`. |
+| `EDGE_EVER_COMMUNITY_REGISTRY_URL` | unset | Optional HTTPS URL of the signed community plugin catalog. Leave it unset to show only the built-in official plugins. |
 
 For secrets, append `_FILE` to a supported variable and point it at a Docker
 secret, for example `EDGE_EVER_AUTH_PASSWORD_FILE=/run/secrets/auth_password`.
-The password/hash, storage encryption keys, and S3 access credentials support
-this form. Do not set both the direct variable and its `_FILE` counterpart.
+The password/hash and S3 access credentials support this form. Do not set both
+the direct variable and its `_FILE` counterpart.
 
 `EDGE_EVER_ALLOW_UNAUTHENTICATED=true` is available for isolated development
 only. Do not expose an unauthenticated instance to a network.
@@ -138,18 +138,20 @@ of the `/data` volume for complete instance recovery:
 
 1. Run `docker compose stop edgeever` and wait for the shutdown-complete log.
    EdgeEver checkpoints SQLite's WAL during graceful shutdown.
-2. Copy or snapshot the entire named volume, including the SQLite file and
-   `resources` directory.
+2. Copy or snapshot the entire named volume, including the SQLite file,
+   `edgeever-secrets.json`, and the `resources` directory.
 3. Start the service with `docker compose start edgeever`.
 
-Keep `EDGE_EVER_STORAGE_ENCRYPTION_KEY` and any explicitly configured
-`EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY` in a separate secret backup. A volume
-backup cannot decrypt stored credentials without those keys. When S3 storage
-is enabled, back up the bucket separately.
+Docker persists the credential-encryption root in `/data/edgeever-secrets.json`,
+so a complete `/data` volume backup can decrypt saved AI and object-storage
+credentials after a container rebuild. Keep any explicit
+`EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY` in a separate secret backup if you
+manage secrets outside the volume. Cloudflare deployments still require the
+Worker authentication secret; they do not use this file. When S3 storage is
+enabled, back up the bucket separately.
 
-Restore only while EdgeEver is stopped, into an empty volume, and restore the
-matching secret keys at the same time. Test backups periodically on a separate
-instance.
+Restore only while EdgeEver is stopped, into an empty volume. Test backups
+periodically on a separate instance.
 
 ## Upgrade and rollback
 
@@ -167,6 +169,20 @@ before it starts accepting traffic. Take a backup first. Application rollback
 does not reverse a database migration; restore the pre-upgrade volume backup
 when a data rollback is required.
 
+**Notebook-restricted tokens and rollback.** Older releases ignore the
+`notebook_access_json` / `notebook_default_access` columns, so rolling back
+past the per-notebook access feature silently widens every restricted token
+back to full workspace access. Before such a rollback, list the restricted
+tokens (`notebook_access_json IS NOT NULL`), revoke them, and re-issue
+equivalent tokens after upgrading again. Unrestricted tokens are unaffected.
+The restriction columns are additive and harmless to older releases.
+
+The image default command is `bun scripts/self-hosted-server.js`. It also keeps
+`scripts/self-hosted-server.mjs` as an alias, because NAS and GUI panels often
+reuse the command saved from v1.62 and earlier. If logs show
+`Module not found "scripts/self-hosted-server.mjs"`, pull a release that includes
+that alias, or clear the custom command so the image default is used.
+
 To move between Cloudflare and Docker, use EdgeEver's full backup/export and
 restore flow. Do not copy a live D1 database file or rewrite migration history.
 
@@ -176,6 +192,46 @@ restore flow. Do not copy a live D1 database file or rewrite migration history.
 docker build --tag edgeever:local .
 docker run --rm -p 8787:8787 \
   -e EDGE_EVER_AUTH_PASSWORD='replace-with-a-long-random-password' \
+  -v edgeever-data:/data \
+  edgeever:local
+```
+
+### System information metadata
+
+**Settings → System information** separates how the image was built from how
+the instance was deployed. Official images fill in the build fields; self-built
+images report them as unknown unless you pass the build arguments below.
+
+| Field | Source | Meaning |
+| ----- | ------ | ------- |
+| Instance build | `--build-arg EDGE_EVER_BUILD_ID` | Commit the image was built from |
+| Image built at | `--build-arg EDGE_EVER_BUILD_CREATED_AT` (ISO 8601) | When the image was built, not when it was deployed or started |
+| Image build source | `--build-arg EDGE_EVER_BUILD_TRIGGER` / `EDGE_EVER_BUILD_METHOD` | How the image was produced, for example `github_release` · `github_actions` for official release images |
+| Container image source | runtime `EDGE_EVER_CONTAINER_IMAGE` | Registry the image was pulled from; set by the official `compose.yaml` |
+| Deployment source | runtime `EDGE_EVER_DEPLOYMENT_TRIGGER` / `EDGE_EVER_DEPLOYMENT_METHOD` | How you deployed this instance; unknown unless you set it |
+| Instance deployment time | Cloudflare only | Docker does not report a deployment time |
+
+Triggers are `github_release`, `main_push` or `manual`. `EDGE_EVER_DEPLOYMENT_METHOD=docker`
+describes a container deployment, while `github_actions`, `cloudflare_workers_builds`
+and `local_cli` describe the mechanism that ran a build or deployment. EdgeEver
+never infers Docker or the registry on its own, because the same server also runs
+directly under Bun and images can be copied between registries. Missing or invalid
+values are shown as unknown.
+
+For a self-built image:
+
+```sh
+docker build \
+  --build-arg EDGE_EVER_BUILD_ID="$(git rev-parse HEAD)" \
+  --build-arg EDGE_EVER_BUILD_CREATED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --build-arg EDGE_EVER_BUILD_TRIGGER=manual \
+  --build-arg EDGE_EVER_BUILD_METHOD=local_cli \
+  --tag edgeever:local .
+docker run --rm -p 8787:8787 \
+  -e EDGE_EVER_AUTH_PASSWORD='replace-with-a-long-random-password' \
+  -e EDGE_EVER_CONTAINER_IMAGE=edgeever:local \
+  -e EDGE_EVER_DEPLOYMENT_TRIGGER=manual \
+  -e EDGE_EVER_DEPLOYMENT_METHOD=docker \
   -v edgeever-data:/data \
   edgeever:local
 ```

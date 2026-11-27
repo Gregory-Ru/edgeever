@@ -3,29 +3,39 @@ import { clean, gt, valid } from "semver";
 const LATEST_RELEASE_API_URL = "https://api.github.com/repos/tianma-if/edgeever/releases/latest";
 
 export const GITHUB_LATEST_RELEASE_URL = "https://github.com/tianma-if/edgeever/releases/latest";
+export const ANDROID_APPLICATION_ID = "org.edgeever.mobile";
+export const GOOGLE_PLAY_APP_URL = "market://details?id=org.edgeever.mobile";
+export const GOOGLE_PLAY_WEB_URL = "https://play.google.com/store/apps/details?id=org.edgeever.mobile";
 
-export type MobileInstallUpdateSource = {
-  id: "github";
-  labelEn: string;
-  labelZh: string;
+type MobileInstallUpdateSourceBase = {
   url: string;
 };
 
-/** GitHub Releases is the canonical source for the latest Android installable build. */
+export type MobileInstallUpdateSource =
+  | MobileInstallUpdateSourceBase & {
+    applicationId: string;
+    fallbackUrl: string;
+    id: "google-play";
+  }
+  | MobileInstallUpdateSourceBase & {
+    id: "github";
+  };
+
+/** Manual destinations presented when a newer Android binary is available. */
 export const ANDROID_INSTALL_UPDATE_SOURCES: readonly MobileInstallUpdateSource[] = [
   {
+    applicationId: ANDROID_APPLICATION_ID,
+    fallbackUrl: GOOGLE_PLAY_WEB_URL,
+    id: "google-play",
+    url: GOOGLE_PLAY_APP_URL,
+  },
+  {
     id: "github",
-    labelEn: "GitHub Releases",
-    labelZh: "GitHub Releases",
     url: GITHUB_LATEST_RELEASE_URL,
   },
 ];
 
-export const getDefaultMobileInstallUpdateUrl = (platform: "android" | "ios" | "web" | "windows" | "macos") => {
-  return GITHUB_LATEST_RELEASE_URL;
-};
-
-type LatestReleaseResponse = {
+type GitHubRelease = {
   assets?: unknown;
   tag_name?: unknown;
 };
@@ -85,7 +95,18 @@ const findAndroidReleaseAsset = (assets: unknown): MobileRelease | null => {
   return releases.length === 1 ? releases[0] : null;
 };
 
-export const findAndroidReleaseVersion = (assets: unknown) => findAndroidReleaseAsset(assets)?.version ?? null;
+const fetchGitHubRelease = async (fetchRelease: typeof fetch) => {
+  const response = await fetchRelease(LATEST_RELEASE_API_URL, {
+    headers: {
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+    },
+  });
+  if (!response.ok) {
+    throw new Error(`GitHub release check failed with status ${response.status}`);
+  }
+  return await response.json() as GitHubRelease;
+};
 
 export const findNewerMobileRelease = async (
   currentVersion: string,
@@ -96,17 +117,7 @@ export const findNewerMobileRelease = async (
     throw new Error(`Invalid installed app version: ${currentVersion}`);
   }
 
-  const response = await fetchRelease(LATEST_RELEASE_API_URL, {
-    headers: {
-      Accept: "application/vnd.github+json",
-      "X-GitHub-Api-Version": "2022-11-28",
-    },
-  });
-  if (!response.ok) {
-    throw new Error(`GitHub release check failed with status ${response.status}`);
-  }
-
-  const release = await response.json() as LatestReleaseResponse;
+  const release = await fetchGitHubRelease(fetchRelease);
   if (typeof release.tag_name !== "string") {
     throw new Error("GitHub release response does not contain a version tag");
   }

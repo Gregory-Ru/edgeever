@@ -1,3 +1,4 @@
+import { memoLocalSnapshot } from "./local-memo-guard";
 import type {
   DesktopMemoCreateParams,
   DesktopMemoListParams,
@@ -6,10 +7,18 @@ import type {
   DesktopRpcParams,
   DesktopRpcResponses,
 } from "@edgeever/shared";
-import { docToMarkdown, docToText, type MemoDetail } from "@edgeever/shared";
+import { docToMarkdown, docToText, markdownToDoc, type MemoDetail } from "@edgeever/shared";
+import { localizeDefaultMemoTemplate } from "@edgeever/shared/memo-template-seeds";
 import type { EdgeEverRepository } from "@/lib/repository";
 import { api, getConfiguredDesktopApiBaseUrl } from "@/lib/api";
 import { createStagedResourceListItem, mapMarkdownResourceUrls, mapTiptapResourceUrls, toApiResourceUrl, toDesktopResourceUrl } from "@/lib/desktop-resources";
+import {
+  applyStagedResourceUrlRewrites,
+  collectStagedResourceReferences,
+  contentReferencesStagedResourceUrl,
+  repairMemoStagedResourceUrls,
+  stagedResourceIdFromUrl,
+} from "@/lib/staged-resource-repair";
 import type { ResourceListItem, ResourceStorageSummary } from "@edgeever/shared";
 import { notifySyncQueueDeferred } from "@/lib/sync-events";
 
@@ -26,6 +35,51 @@ const toDisplayMemo = (memo: MemoDetail): MemoDetail => ({
   contentJson: mapTiptapResourceUrls(memo.contentJson, toDesktopResourceUrl),
   contentMarkdown: mapMarkdownResourceUrls(memo.contentMarkdown, toDesktopResourceUrl) ?? "",
 });
+
+const liveStagedIdsForMemo = async (memoId: string) => {
+  const staged = await listStagedResources();
+  return new Set(
+    staged
+      .filter((resource) => resource.memoId === memoId)
+      .map((resource) => stagedResourceIdFromUrl(resource.url))
+      .filter((id): id is string => Boolean(id)),
+  );
+};
+
+const resourcesForMemo = async (memoId: string) => {
+  const listed = await request("resource.list", { limit: 500 });
+  return listed.resources.filter((resource) => resource.memoId === memoId);
+};
+
+const rewriteUploadedAliases = async <T extends { contentJson?: unknown; contentMarkdown?: string | null }>(memoId: string, memo: T): Promise<T> => {
+  const aliases = await window.edgeeverDesktop?.listStagedResourceAliases?.(memoId) ?? [];
+  if (aliases.length === 0) return memo;
+  const rewrites = aliases.map((item) => ({
+    placeholder: `edgeever-staged://${item.id}`,
+    url: `/api/v1/resources/${encodeURIComponent(item.resourceId)}/blob`,
+  }));
+  return {
+    ...memo,
+    contentJson: applyStagedResourceUrlRewrites(memo.contentJson, rewrites) as T["contentJson"],
+    contentMarkdown: typeof memo.contentMarkdown === "string"
+      ? applyStagedResourceUrlRewrites(memo.contentMarkdown, rewrites) as string
+      : memo.contentMarkdown,
+  };
+};
+
+const repairDisplayedMemo = async (memo: MemoDetail): Promise<MemoDetail> => {
+  if (
+    !contentReferencesStagedResourceUrl(memo.contentJson)
+    && !contentReferencesStagedResourceUrl(memo.contentMarkdown)
+  ) {
+    return toDisplayMemo(memo);
+  }
+  const aliased = await rewriteUploadedAliases(memo.id, memo);
+  if (!contentReferencesStagedResourceUrl(aliased.contentJson)
+    && !contentReferencesStagedResourceUrl(aliased.contentMarkdown)) return toDisplayMemo(aliased);
+  const [resources, liveStagedIds] = await Promise.all([resourcesForMemo(memo.id), liveStagedIdsForMemo(memo.id)]);
+  return toDisplayMemo(repairMemoStagedResourceUrls(aliased, resources, liveStagedIds));
+};
 
 const listStagedResources = async (): Promise<ResourceListItem[]> => {
   const bridge = window.edgeeverDesktop;
@@ -62,6 +116,12 @@ const request = async <M extends DesktopRpcMethod>(method: M, params: DesktopRpc
   return bridge.sidecarRequest<DesktopRpcResponses[M]>(method, params);
 };
 
+export const cancelPendingDesktopImportMemo = async (memoId: string) => {
+  const result = await request("memo.delete", { memoId, permanent: true, cancelPendingCreate: true });
+  window.dispatchEvent(new CustomEvent("edgeever:sync-queue-changed"));
+  return result;
+};
+
 export const createDesktopRepository = (): EdgeEverRepository => ({
   listNotebooks: () => request("notebook.list", {}),
 
@@ -76,6 +136,11 @@ export const createDesktopRepository = (): EdgeEverRepository => ({
   }),
 
   deleteNotebook: (notebookId) => request("notebook.delete", { notebookId }).then((result) => {
+    window.dispatchEvent(new CustomEvent("edgeever:sync-queue-changed"));
+    return result;
+  }),
+
+  trashNotebook: (notebookId) => request("notebook.trash", { notebookId }).then((result) => {
     window.dispatchEvent(new CustomEvent("edgeever:sync-queue-changed"));
     return result;
   }),
@@ -101,13 +166,9 @@ export const createDesktopRepository = (): EdgeEverRepository => ({
       return local;
     }
     if (typeof navigator !== "undefined" && !navigator.onLine) return local;
-    try {
-      const remote = await api.listTemplates();
-      await Promise.all(remote.templates.map((template) => request("template.cache", { template })));
-      return remote;
-    } catch (error) {
-      throw error;
-    }
+    const remote = await api.listTemplates();
+    await Promise.all(remote.templates.map((template) => request("template.cache", { template })));
+    return remote;
   },
   createTemplate: (input) => request("template.create", input).then((result) => {
     window.dispatchEvent(new CustomEvent("edgeever:sync-queue-changed"));
@@ -121,14 +182,26 @@ export const createDesktopRepository = (): EdgeEverRepository => ({
     window.dispatchEvent(new CustomEvent("edgeever:sync-queue-changed"));
     return result;
   }),
-  useTemplate: async (templateId, notebookId) => {
+  useTemplate: async (templateId, notebookId, locale) => {
     const templates = await createDesktopRepository().listTemplates();
-    const template = templates.templates.find((candidate) => candidate.id === templateId);
-    if (!template) throw new Error(`Template not found: ${templateId}`);
+    const stored = templates.templates.find((candidate) => candidate.id === templateId);
+    if (!stored) throw new Error(`Template not found: ${templateId}`);
+    const template = locale ? localizeDefaultMemoTemplate(stored, locale) : stored;
     return createDesktopRepository().createMemo({ notebookId, title: template.title ?? "", contentMarkdown: template.contentMarkdown, tags: template.tags });
   },
   uploadMemoResource: async (memoId, file) => {
     const result = await api.uploadMemoResource(memoId, file);
+    await request("resource.cache", { resource: result.resource });
+    return { resource: { ...result.resource, url: toDesktopResourceUrl(result.resource.url) } };
+  },
+
+  readResource: async (resourceId) => (
+    await api.getResourceResponse(`/api/v1/resources/${encodeURIComponent(resourceId)}/blob`, { cache: "no-store" })
+  ).blob(),
+
+  updateResource: async (resourceId, file, expectedContentHash) => {
+    const result = await api.updateResourceContent(resourceId, file, expectedContentHash);
+    await request("resource.delete", { resourceId });
     await request("resource.cache", { resource: result.resource });
     return { resource: { ...result.resource, url: toDesktopResourceUrl(result.resource.url) } };
   },
@@ -197,10 +270,38 @@ export const createDesktopRepository = (): EdgeEverRepository => ({
     window.dispatchEvent(new CustomEvent("edgeever:sync-queue-changed"));
     return result;
   }),
-  mergeMemos: (input) => request("memo.merge", input).then((result) => {
+  mergeMemos: async (input) => {
+    const result = await request("memo.merge", input);
     window.dispatchEvent(new CustomEvent("edgeever:sync-queue-changed"));
-    return { memo: toDisplayMemo(result.memo) };
-  }),
+    return { memo: await repairDisplayedMemo(result.memo) };
+  },
+
+  duplicateMemo: async (memoId, input = {}) => {
+    if (typeof navigator !== "undefined" && !navigator.onLine) throw new Error("memo_duplicate_offline");
+    // The server copies the note, so its local edits are synchronized first.
+    const { syncDesktopData } = await import("@/lib/desktop-sync");
+    await syncDesktopData();
+    // The sidecar lists at most 200 outbox items, so a change of this note
+    // further down the queue cannot be seen. Duplicate only when the whole
+    // outstanding queue was listed and none of it belongs to this note.
+    const [status, outbox] = await Promise.all([
+      request("sync.status", {}),
+      request("sync.outbox.list", { limit: 200, includeConflicts: true }),
+    ]);
+    const outstanding = status.pending + status.error + status.conflict;
+    if (
+      status.syncing > 0
+      || outbox.items.length < outstanding
+      || outbox.items.some((item) => item.entityId === memoId)
+    ) {
+      throw new Error("memo_duplicate_pending_changes");
+    }
+    const result = await api.duplicateMemo(memoId, input);
+    await request("sync.apply", {
+      changes: [{ entityType: "memo", operation: "upsert", entityId: result.memo.id, memo: result.memo, notebook: null }],
+    });
+    return { memo: await repairDisplayedMemo((await request("memo.get", { memoId: result.memo.id, includeDeleted: false })).memo) };
+  },
 
   listMemos: (params) => {
     const rpcParams: DesktopMemoListParams = {
@@ -212,22 +313,50 @@ export const createDesktopRepository = (): EdgeEverRepository => ({
 
   getMemo: async (memoId, includeDeleted = false) => {
     const result = await request("memo.get", { memoId, includeDeleted });
-    return { memo: toDisplayMemo(result.memo) };
+    return { memo: await repairDisplayedMemo(result.memo) };
   },
 
   createMemo: (input) => {
-    const rpcParams: DesktopMemoCreateParams = input;
+    // The sidecar fallback wraps raw lines as paragraphs; parse Markdown here
+    // with the same schema used by the editor before persisting a new note.
+    const contentJson = input.contentJson ?? markdownToDoc(input.contentMarkdown ?? "");
+    const rpcParams: DesktopMemoCreateParams = {
+      ...input,
+      contentJson,
+      contentMarkdown: mapMarkdownResourceUrls(input.contentMarkdown, toApiResourceUrl),
+      contentText: docToText(contentJson),
+    };
     return request("memo.create", rpcParams).then((result) => {
       window.dispatchEvent(new CustomEvent("edgeever:sync-queue-changed"));
       return result;
     });
   },
 
-  updateMemo: async (memo: MemoDetail, input) => {
-    const portableContentJson = mapTiptapResourceUrls(input.contentJson, toApiResourceUrl);
-    const contentMarkdown = input.contentMarkdown === undefined
+  updateMemo: async (memo: MemoDetail, input, options) => {
+    const needsStagedRepair = contentReferencesStagedResourceUrl(input.contentJson)
+      || contentReferencesStagedResourceUrl(input.contentMarkdown);
+    const aliasedInput = needsStagedRepair
+      ? await rewriteUploadedAliases(memo.id, { contentJson: input.contentJson, contentMarkdown: input.contentMarkdown })
+      : input;
+    const repairedInput = contentReferencesStagedResourceUrl(aliasedInput.contentJson)
+      || contentReferencesStagedResourceUrl(aliasedInput.contentMarkdown)
+      ? repairMemoStagedResourceUrls(aliasedInput, ...(await Promise.all([resourcesForMemo(memo.id), liveStagedIdsForMemo(memo.id)])))
+      : aliasedInput;
+    if (contentReferencesStagedResourceUrl(repairedInput.contentJson)
+      || contentReferencesStagedResourceUrl(repairedInput.contentMarkdown)) {
+      const live = new Set((await window.edgeeverDesktop?.listStagedResources() ?? []).map((item) => item.id));
+      const references = collectStagedResourceReferences(repairedInput);
+      if (references.length === 0 || references.some((reference) => !live.has(reference.stagedId))) {
+        throw new Error("Memo contains a missing staged resource");
+      }
+    }
+    const portableContentJson = mapTiptapResourceUrls(repairedInput.contentJson ?? input.contentJson, toApiResourceUrl);
+    const contentMarkdown = repairedInput.contentMarkdown === undefined && input.contentMarkdown === undefined
       ? docToMarkdown(portableContentJson)
-      : mapMarkdownResourceUrls(input.contentMarkdown, toApiResourceUrl);
+      : mapMarkdownResourceUrls(
+        typeof repairedInput.contentMarkdown === "string" ? repairedInput.contentMarkdown : input.contentMarkdown,
+        toApiResourceUrl,
+      );
     const rpcParams: DesktopMemoUpdateParams & { contentText: string } = {
       memoId: memo.id,
       expectedRevision: memo.revision,
@@ -235,18 +364,37 @@ export const createDesktopRepository = (): EdgeEverRepository => ({
       title: input.title,
       contentJson: portableContentJson,
       contentMarkdown,
-      contentText: docToText(input.contentJson),
+      contentText: docToText(portableContentJson),
       tags: input.tags,
     };
-    const result = await request("memo.update", rpcParams);
+    let result;
+    if (options?.guardLocalSnapshot) {
+      const snapshot = memoLocalSnapshot(memo);
+      try {
+        result = await request("memo.updateGuarded", {
+          ...rpcParams,
+          expectedLocalSnapshot: { ...snapshot,
+            contentJson: mapTiptapResourceUrls(snapshot.contentJson, toApiResourceUrl),
+            contentMarkdown: mapMarkdownResourceUrls(snapshot.contentMarkdown, toApiResourceUrl) ?? snapshot.contentMarkdown,
+          },
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message.includes("NOTE_CONFLICT:")) throw Object.assign(new Error(message), { code: "NOTE_CONFLICT" });
+        if (message.includes("Unknown sidecar method: memo.updateGuarded")) throw Object.assign(new Error("Upgrade the desktop host before using guarded plugin note edits."), { code: "HOST_UPGRADE_REQUIRED" });
+        throw error;
+      }
+    } else {
+      result = await request("memo.update", rpcParams);
+    }
     notifySyncQueueDeferred();
-    return { memo: toDisplayMemo(result.memo), queued: true as const };
+    return { memo: await repairDisplayedMemo(result.memo), queued: true as const };
   },
 
   adoptCloudMemo: async (memoId) => {
     const { discardDesktopMemoConflict } = await import("@/lib/desktop-sync");
     const memo = await discardDesktopMemoConflict(memoId);
-    return { memo: toDisplayMemo(memo) };
+    return { memo: await repairDisplayedMemo(memo) };
   },
 
   deleteMemo: (memoId, permanent = false) => request("memo.delete", { memoId, permanent }).then((result) => {

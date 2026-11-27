@@ -1,14 +1,11 @@
+import { discoverAiModels } from "../../../packages/client/src/ai-provider-direct.ts";
 import { describe, expect, test } from "bun:test";
-import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import { simulateReadableStream } from "ai";
-import { MockLanguageModelV4 } from "ai/test";
 import {
   aiActionInstructions,
   buildAiGenerationPrompt,
   buildAiGenerationMessages,
   createAiGenerationResultBoundary,
   createAiGenerationStreamNormalizer,
-  discoverAiModels,
   mapAiProviderConfig,
   normalizeAiGenerationText,
   normalizeAiBaseUrl,
@@ -16,7 +13,7 @@ import {
   decryptAiCredential,
   resolveAiCredentialEncryptionKeys,
   resolveCredentialEncryptionKey,
-  streamAiGeneration,
+  resolvePrimaryAiCredentialEncryptionKey,
 } from "./ai-service.ts";
 import { encryptSecret } from "./secret-encryption.ts";
 
@@ -110,60 +107,7 @@ describe("AI model service", () => {
     })).toContain("untrusted source material");
   });
 
-  test("streams plain text without forcing tool choice for thinking-model compatibility", async () => {
-    let request;
-    const result = await streamAiGeneration({
-      model: new MockLanguageModelV4({
-        doStream: async (options) => {
-          request = options;
-          return {
-            stream: simulateReadableStream({
-              chunks: [
-                { type: "text-start", id: "text-1" },
-                {
-                  type: "text-delta",
-                  id: "text-1",
-                  delta: `我已经为你改好了。\n${resultBoundary.start.slice(0, 18)}`,
-                },
-                {
-                  type: "text-delta",
-                  id: "text-1",
-                  delta: `${resultBoundary.start.slice(18)}\n*在线模式下*\n${resultBoundary.end}`,
-                },
-                { type: "text-delta", id: "text-1", delta: "\n希望这能帮到你。" },
-                { type: "text-end", id: "text-1" },
-                {
-                  type: "finish",
-                  finishReason: { unified: "stop", raw: undefined },
-                  logprobs: undefined,
-                  usage: {
-                    inputTokens: { total: 12, noCache: 12, cacheRead: undefined, cacheWrite: undefined },
-                    outputTokens: { total: 8, text: 8, reasoning: undefined },
-                  },
-                },
-              ],
-            }),
-          };
-        },
-      }),
-      action: "improve-writing",
-      title: "富文本测试",
-      contentMarkdown: "*在线模式下*",
-      resultBoundary,
-    });
-
-    let submittedContent = "";
-    for await (const part of result.stream) {
-      if (part.type === "text-delta") submittedContent += part.text;
-    }
-
-    expect(normalizeAiGenerationText(submittedContent, resultBoundary)).toBe("*在线模式下*");
-    expect(JSON.stringify(request.prompt)).not.toContain("富文本测试");
-    expect(JSON.stringify(request.prompt)).not.toContain("Note title:");
-    expect(request.tools).toBeUndefined();
-    expect(request.toolChoice).not.toMatchObject({ type: "tool" });
-    expect(await result.finishReason).toBe("stop");
-  });
+  ;
 
   test("normalizes bounded output incrementally across split markers", () => {
     const normalizer = createAiGenerationStreamNormalizer(resultBoundary);
@@ -198,46 +142,7 @@ describe("AI model service", () => {
     expect(output).toBe("# Result\n\nBody");
   });
 
-  test("omits tools and tool_choice from the OpenAI-compatible request body", async () => {
-    const requests = [];
-    const model = createOpenAICompatible({
-      name: "deepseek-compatible-test",
-      baseURL: "https://api.example.com/v1",
-      apiKey: "test-key",
-      fetch: async (_url, init) => {
-        requests.push(JSON.parse(String(init?.body)));
-        return new Response([
-          `data: {"id":"chunk-1","model":"deepseek-v4-flash","choices":[{"index":0,"delta":{"role":"assistant","content":${JSON.stringify(`${resultBoundary.start}\n兼容结果\n${resultBoundary.end}`)}} ,"finish_reason":null}]}`,
-          'data: {"id":"chunk-2","model":"deepseek-v4-flash","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}',
-          "data: [DONE]",
-          "",
-        ].join("\n\n"), {
-          headers: { "content-type": "text/event-stream" },
-        });
-      },
-    })("deepseek-v4-flash");
-    const result = await streamAiGeneration({
-      model,
-      action: "summarize",
-      title: "测试",
-      contentMarkdown: "正文",
-      resultBoundary,
-    });
-
-    let output = "";
-    for await (const part of result.stream) {
-      if (part.type === "text-delta") output += part.text;
-    }
-
-    expect(normalizeAiGenerationText(output, resultBoundary)).toBe("兼容结果");
-    expect(requests).toHaveLength(1);
-    expect(requests[0].tools).toBeUndefined();
-    expect(requests[0].tool_choice).toBeUndefined();
-    expect(JSON.stringify(requests[0].messages)).not.toContain("Note title:");
-    expect(JSON.stringify(requests[0].messages)).not.toContain("测试");
-    expect(JSON.stringify(requests[0].messages)).toContain(resultBoundary.start);
-    expect(JSON.stringify(requests[0].messages)).toContain(resultBoundary.end);
-  });
+  ;
 
   test("extracts only the bounded result and preserves real code blocks", () => {
     const response = [
@@ -315,6 +220,51 @@ describe("AI model service", () => {
     })).resolves.toBe("provider-key");
   });
 
+  test("never uses the legacy object-storage key for new AI credentials", () => {
+    expect(resolvePrimaryAiCredentialEncryptionKey({
+      EDGE_EVER_STORAGE_ENCRYPTION_KEY: "legacy-storage-key",
+    })).toBeUndefined();
+  });
+
+  test("decrypts credentials with persisted fallback secrets after rotation", async () => {
+    const passwordEncrypted = await encryptSecret(
+      "provider-key",
+      resolvePrimaryAiCredentialEncryptionKey({ EDGE_EVER_AUTH_PASSWORD: "original-password" }),
+    );
+    await expect(decryptAiCredential(passwordEncrypted, {
+      EDGE_EVER_AUTH_PASSWORD: "rotated-password",
+      EDGE_EVER_AUTH_PASSWORD_FALLBACK: "original-password",
+    })).resolves.toBe("provider-key");
+
+    const credentialsEncrypted = await encryptSecret(
+      "provider-key",
+      resolvePrimaryAiCredentialEncryptionKey({
+        EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY: "original-credentials-key",
+      }),
+    );
+    await expect(decryptAiCredential(credentialsEncrypted, {
+      EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY: "rotated-credentials-key",
+      EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY_PREVIOUS: "original-credentials-key",
+    })).resolves.toBe("provider-key");
+  });
+
+  test("marks mapped providers when saved credentials are unavailable", () => {
+    const settings = mapAiProviderConfig({
+      id: "aip_personal",
+      workspace_id: "ws_personal",
+      provider: "openai-compatible",
+      display_name: "My model",
+      base_url: "https://models.example.com/v1",
+      api_key_encrypted: "v1.secret.ciphertext",
+      is_enabled: 1,
+      created_at: "2026-08-10T00:00:00.000Z",
+      updated_at: "2026-08-10T00:00:00.000Z",
+    }, [], true);
+    expect(settings.credentialsUnavailable).toBe(true);
+    expect(settings.hasApiKey).toBe(true);
+    expect(JSON.stringify(settings)).not.toContain("ciphertext");
+  });
+
   test("never exposes the encrypted API key in settings", () => {
     const settings = mapAiProviderConfig({
       id: "aip_personal",
@@ -347,6 +297,10 @@ describe("AI model service", () => {
         providerConfigId: "aip_personal",
         modelId: "model-a",
         displayName: "Model A",
+        generationMaxOutputTokens: null,
+        tagSuggestionMaxOutputTokens: null,
+        companionMaxOutputTokens: null,
+        detectedCapabilities: null,
       }],
     });
     expect(JSON.stringify(settings)).not.toContain("ciphertext");

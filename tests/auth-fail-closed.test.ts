@@ -9,10 +9,15 @@ const executionContext = {
 
 const createDatabase = (options: { userId?: string; error?: Error } = {}) =>
   ({
-    prepare() {
+    prepare(sql: string) {
       return {
+        bind() {
+          return this;
+        },
         async first() {
           if (options.error) throw options.error;
+          if (sql.includes("d1_migrations")) return { name: "0035_normalized_memo_tags.sql" };
+          if (sql.includes("object_storage_configs")) return { provider: "s3" };
           return options.userId ? { id: options.userId } : null;
         },
       };
@@ -74,7 +79,102 @@ describe("production authentication guard", () => {
     });
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ ok: true });
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      build: expect.any(String),
+      deployment: { trigger: "unknown", method: "unknown" },
+      migration: "0035",
+      storage: { database: "d1", resources: "r2" },
+      objectStorageProvider: "s3",
+    });
+  });
+
+  test("reports deployment metadata supplied by the running instance", async () => {
+    const response = await fetchApi("/api/health", {
+      DB: createDatabase({ userId: "owner" }),
+      RESOURCES: {},
+      EDGE_EVER_AUTH_PASSWORD: "configured-secret",
+      EDGE_EVER_DEPLOYMENT_TRIGGER: "github_release",
+      EDGE_EVER_DEPLOYMENT_METHOD: "github_actions",
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      deployment: { trigger: "github_release", method: "github_actions" },
+    });
+  });
+
+  test("keeps Cloudflare health free of image build metadata", async () => {
+    const response = await fetchApi("/api/health", {
+      DB: createDatabase({ userId: "owner" }),
+      RESOURCES: {},
+      EDGE_EVER_AUTH_PASSWORD: "configured-secret",
+      EDGE_EVER_BUILD_CREATED_AT: "2026-01-02T03:04:05Z",
+      EDGE_EVER_BUILD_TRIGGER: "main_push",
+      EDGE_EVER_BUILD_METHOD: "github_actions",
+    });
+
+    expect(response.status).toBe(200);
+    const health = await response.json() as Record<string, unknown>;
+    expect(health).not.toHaveProperty("buildCreatedAt");
+    expect(health).not.toHaveProperty("buildProvenance");
+    expect(health).not.toHaveProperty("containerImageSource");
+    expect(health.deploymentVersionCreatedAt).toBeNull();
+  });
+
+  test("reports self-hosted image build metadata separately from deployment metadata", async () => {
+    const response = await fetchApi("/api/health", {
+      DB: createDatabase({ userId: "owner" }),
+      RESOURCES: {},
+      EDGE_EVER_AUTH_PASSWORD: "configured-secret",
+      EDGE_EVER_RUNTIME: "self-hosted-bun",
+      EDGE_EVER_BUILD_CREATED_AT: "2026-01-02T03:04:05Z",
+      EDGE_EVER_BUILD_TRIGGER: "github_release",
+      EDGE_EVER_BUILD_METHOD: "github_actions",
+      EDGE_EVER_DEPLOYMENT_TRIGGER: "manual",
+      EDGE_EVER_DEPLOYMENT_METHOD: "docker",
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      runtime: "self-hosted-bun",
+      containerImageSource: "unknown",
+      buildCreatedAt: "2026-01-02T03:04:05.000Z",
+      buildProvenance: { trigger: "github_release", method: "github_actions" },
+      deployment: { trigger: "manual", method: "docker" },
+      deploymentVersionCreatedAt: null,
+    });
+  });
+
+  test("keeps anonymous share responses out of search indexes, caches and Referer headers", async () => {
+    for (const path of ["/api/public/shares/not-a-token", "/api/public/notebook-shares/not-a-token", "/api/public/forms/not-a-token"]) {
+      const response = await fetchApi(path, {
+        DB: createDatabase({ userId: "owner" }),
+        RESOURCES: {},
+        EDGE_EVER_AUTH_PASSWORD: "configured-secret",
+      });
+
+      expect(response.status).toBe(404);
+      expect(response.headers.get("X-Robots-Tag")).toBe("noindex, nofollow, noarchive, nosnippet, noimageindex");
+      expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+      expect(response.headers.get("Referrer-Policy")).toBe("no-referrer");
+    }
+  });
+
+  test("reports exhausted D1 daily quotas without exposing the underlying database error", async () => {
+    for (const operation of ["read", "write"]) {
+      const response = await fetchApi("/api/health", {
+        DB: createDatabase({ error: new Error("Query failed", {
+          cause: new Error(`D1_ERROR: Your account has exceeded D1's free tier daily row ${operation} limit. private-query-details`),
+        }) }),
+        EDGE_EVER_AUTH_PASSWORD: "configured-secret",
+      });
+      expect(response.status).toBe(503);
+      const body = await response.json();
+      expect(body.error.code).toBe("database_daily_quota_exceeded");
+      expect(body.error.message).toContain("00:00 UTC");
+      expect(JSON.stringify(body)).not.toContain("private-query-details");
+    }
   });
 
   test("does not misreport transient D1 failures as unapplied migrations", async () => {

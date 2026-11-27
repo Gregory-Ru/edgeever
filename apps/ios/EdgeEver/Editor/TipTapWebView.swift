@@ -21,8 +21,10 @@ struct TipTapWebView: UIViewRepresentable {
     let onChange: ((String, String) -> Void)?
     var onResourcePress: ((ResourceTarget) -> Void)? = nil
     var onImagePreview: ((_ source: String, _ alt: String) -> Void)? = nil
+    var onDoubleTap: (() -> Void)? = nil
     var onPickImage: (() -> Void)? = nil
     var onSearchResult: ((_ count: Int, _ index: Int) -> Void)? = nil
+    var onReaderScroll: ((_ collapsed: Bool) -> Void)? = nil
     var onImageExportEvent: (([String: Any]) -> Void)? = nil
     var onBodyReady: (() -> Void)? = nil
 
@@ -54,8 +56,10 @@ struct TipTapWebView: UIViewRepresentable {
                 onChange: onChange,
                 onResourcePress: onResourcePress,
                 onImagePreview: onImagePreview,
+                onDoubleTap: onDoubleTap,
                 onPickImage: onPickImage,
                 onSearchResult: onSearchResult,
+                onReaderScroll: onReaderScroll,
                 onImageExportEvent: onImageExportEvent,
                 onBodyReady: onBodyReady
             )
@@ -150,14 +154,16 @@ enum TipTapResourceLoader {
         return """
         (function(){
           try {
-            if (!window.EdgeEverEditor) return;
+            if (!window.EdgeEverEditor || typeof window.EdgeEverEditor.\(fn) !== 'function') return false;
             var bin = atob('\(b64)');
             var bytes = new Uint8Array(bin.length);
             for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
             var text = new TextDecoder('utf-8').decode(bytes);
             window.EdgeEverEditor.\(fn)(text);
+            return true;
           } catch (e) {
             try { window.webkit.messageHandlers.edgeever.postMessage({type:'error', message: String(e)}); } catch (_) {}
+            return false;
           }
         })();
         """
@@ -452,6 +458,11 @@ enum TipTapResourceLoader {
         if (suppress || mode !== 'editor') return;
         const md = htmlToMd(editor.innerHTML);
         post({ type: 'change', contentMarkdown: md, contentJson: JSON.stringify({type:'doc',content:[{type:'paragraph',content:[{type:'text',text:md}]}]}) });
+      });
+      editor.addEventListener('dblclick', (event) => {
+        if (mode !== 'viewer' || event.target.closest('a,button,img,input,textarea,select')) return;
+        event.preventDefault();
+        post({ type: 'doubleTap' });
       });
       post({ type: 'ready', startupMs: 0 });
     })();

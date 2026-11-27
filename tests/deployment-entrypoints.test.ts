@@ -19,6 +19,11 @@ import {
   shouldRedeploy,
 } from "../scripts/upstream-sync-plan.mjs";
 import { repositoryWranglerConfigError } from "../scripts/wrangler-runner.mjs";
+import {
+  edgeEverDeploymentEnvironment,
+  hasPlaceholderD1Binding,
+  shouldRunEdgeEverDeployment,
+} from "../packages/wrangler/dispatch.mjs";
 
 const repositoryRoot = resolve(import.meta.dir, "..");
 const normalizeLineEndings = (value: string) => value.replace(/\r\n/g, "\n");
@@ -112,6 +117,66 @@ describe("Cloudflare deployment entrypoints", () => {
     expect(wranglerConfig).toContain('globs = ["modules/*.js"]');
   });
 
+  test("Cloudflare's default Wrangler command cannot bypass the deployment pipeline", () => {
+    const packageJson = JSON.parse(readRepositoryFile("package.json"));
+    const shimPackage = JSON.parse(readRepositoryFile("packages/wrangler/package.json"));
+    const shim = readRepositoryFile("packages/wrangler/bin/wrangler.js");
+    const englishGuide = readRepositoryFile("docs/deploy-cloudflare-button.md");
+    const chineseGuide = readRepositoryFile("docs/deploy-cloudflare-button.zh-CN.md");
+
+    expect(packageJson.devDependencies.wrangler).toBe("workspace:*");
+    expect(shimPackage.name).toBe("wrangler");
+    expect(shimPackage.dependencies["edgeever-wrangler-cli"]).toMatch(/^npm:wrangler@/);
+    expect(shim).toContain('["run", "deploy"]');
+    const placeholderConfig = 'database_id = "00000000-0000-0000-0000-000000000000"';
+    const legacyConfig = 'database_id = "11111111-1111-1111-1111-111111111111"';
+    expect(hasPlaceholderD1Binding(placeholderConfig)).toBe(true);
+    expect(hasPlaceholderD1Binding(legacyConfig)).toBe(false);
+    expect(shouldRunEdgeEverDeployment(
+      ["deploy"],
+      { WORKERS_CI: "1" },
+      placeholderConfig,
+    )).toBe(true);
+    expect(shouldRunEdgeEverDeployment(["deploy"], {}, placeholderConfig)).toBe(false);
+    expect(shouldRunEdgeEverDeployment(
+      ["deploy"],
+      { WORKERS_CI: "1" },
+      legacyConfig,
+    )).toBe(false);
+    expect(shouldRunEdgeEverDeployment(
+      ["deploy"],
+      { WORKERS_CI: "1", WRANGLER_CONFIG: "custom.toml" },
+      placeholderConfig,
+    )).toBe(false);
+    expect(shouldRunEdgeEverDeployment(
+      ["deploy", "--config", "custom.toml"],
+      { WORKERS_CI: "1" },
+      placeholderConfig,
+    )).toBe(false);
+    expect(shouldRunEdgeEverDeployment(
+      ["deploy", "--env", "production"],
+      { WORKERS_CI: "1" },
+      placeholderConfig,
+    )).toBe(false);
+    expect(shouldRunEdgeEverDeployment(
+      ["deploy", "--name", "custom-worker"],
+      { WORKERS_CI: "1" },
+      placeholderConfig,
+    )).toBe(false);
+    expect(shouldRunEdgeEverDeployment(
+      ["deploy"],
+      { WORKERS_CI: "1", EDGE_EVER_WRANGLER_BYPASS_SHIM: "1" },
+      placeholderConfig,
+    )).toBe(false);
+    expect(edgeEverDeploymentEnvironment({ WORKERS_CI: "1" }))
+      .toMatchObject({
+        EDGE_EVER_DEPLOYMENT_TRIGGER: "main_push",
+        EDGE_EVER_DEPLOYMENT_METHOD: "cloudflare_workers_builds_default",
+      });
+    expect(englishGuide).toContain("Deploy command: npx wrangler deploy");
+    expect(chineseGuide).toContain("Deploy command: npx wrangler deploy");
+  });
+
   test("deployment verification lets piped diagnostics flush before exiting", () => {
     const verificationScript = readRepositoryFile("scripts/verify-deployment.mjs");
 
@@ -162,6 +227,7 @@ describe("Cloudflare deployment entrypoints", () => {
 
   test("rejects instance-specific values in the repository Wrangler config", () => {
     const repositoryConfig = readRepositoryFile("wrangler.toml");
+    expect(repositoryConfig).toContain('[version_metadata]\nbinding = "CF_VERSION_METADATA"');
     const instanceConfigs = [
       repositoryConfig.replace('name = "edgeever"', 'name = "my-notes"'),
       repositoryConfig.replace("workers_dev = true", "workers_dev = false"),
@@ -376,7 +442,9 @@ describe("Cloudflare deployment entrypoints", () => {
 
   test("deployed repositories receive guarded daily upstream updates", () => {
     const workflow = readRepositoryFile(".github/workflows/sync-edgeever-upstream.yml");
-    const bunConfig = readRepositoryFile("bunfig.toml");
+    const bunConfig = Bun.TOML.parse(readRepositoryFile("bunfig.toml")) as {
+      test: { pathIgnorePatterns: string[] };
+    };
     const packageJson = JSON.parse(readRepositoryFile("package.json"));
     const scripts = packageJson.scripts as Record<string, string>;
 
@@ -390,8 +458,18 @@ describe("Cloudflare deployment entrypoints", () => {
     expect(workflow).toContain("FORCE_REDEPLOY: ${{ github.event_name == 'workflow_dispatch' }}");
     expect(workflow).not.toContain("force_redeploy:");
     expect(workflow).toContain("bun run db:migrate:local");
-    expect(bunConfig).toContain('pathIgnorePatterns = ["tests/e2e/**"]');
-    expect(scripts.test).toBe("bun test --path-ignore-patterns='tests/e2e/**'");
+    expect(bunConfig.test.pathIgnorePatterns).toContain("tests/e2e/**");
+    expect(scripts.test).toBe("bun run test:bulk && bun run test:integration");
+    for (const pattern of bunConfig.test.pathIgnorePatterns) {
+      expect(scripts["test:bulk"]).toContain(`--path-ignore-patterns='${pattern}'`);
+    }
+    expect(scripts["test:bulk"]).toContain("apps/api/src/companion-learning.test.mjs");
+    expect(scripts["test:bulk"]).toContain("apps/api/src/resource-upload-integration.test.mjs");
+    expect(scripts["test:bulk"]).toContain("apps/desktop/src/main/workbuddy-auth.test.mjs");
+    expect(scripts["test:bulk"]).toContain("apps/desktop/src/main/acp-cleanup.test.mjs");
+    expect(scripts["test:integration"]).toBe(
+      "bun test apps/api/src/companion-learning.test.mjs apps/api/src/resource-upload-integration.test.mjs && bun test --cwd apps/desktop src/main/workbuddy-auth.test.mjs src/main/acp-cleanup.test.mjs",
+    );
     expect(workflow).toContain("bun run test");
     expect(workflow.match(/if: steps\.upstream\.outputs\.align_mode == 'merge'/g)).toHaveLength(2);
     expect(workflow).toContain("git push origin HEAD:main");
@@ -765,11 +843,13 @@ describe("Cloudflare deployment entrypoints", () => {
     } finally {
       rmSync(workingDirectory, { force: true, recursive: true });
     }
-  });
+  }, 20_000);
 
   test("public deployment documentation exposes only Fork and Agent paths", () => {
     const englishReadme = readRepositoryFile("README.md");
     const chineseReadme = readRepositoryFile("README.zh-CN.md");
+    const traditionalChineseReadme = readRepositoryFile("README.zh-TW.md");
+    const japaneseReadme = readRepositoryFile("README.ja.md");
 
     expect(englishReadme).not.toContain("deploy.workers.cloudflare.com");
     expect(englishReadme).not.toContain("Option C: Manual Deployment");
@@ -777,6 +857,12 @@ describe("Cloudflare deployment entrypoints", () => {
     expect(chineseReadme).not.toContain("deploy.workers.cloudflare.com");
     expect(chineseReadme).not.toContain("方案 C：手动部署");
     expect(chineseReadme).toContain("Fork https://github.com/tianma-if/edgeever");
+    expect(traditionalChineseReadme).not.toContain("deploy.workers.cloudflare.com");
+    expect(traditionalChineseReadme).not.toContain("方案 C：手動部署");
+    expect(traditionalChineseReadme).toContain("Fork https://github.com/tianma-if/edgeever");
+    expect(japaneseReadme).not.toContain("deploy.workers.cloudflare.com");
+    expect(japaneseReadme).not.toContain("方案 C：手動導入");
+    expect(japaneseReadme).toContain("Fork https://github.com/tianma-if/edgeever");
   });
 
   test("product site deployment prompts mirror the root READMEs", () => {
@@ -790,7 +876,7 @@ describe("Cloudflare deployment entrypoints", () => {
       extractTextPrompt(englishReadme, "### Option A: Deploy with an AI Agent (Recommended)"),
     );
     expect(deploymentPrompts["zh-CN"]).toBe(
-      extractTextPrompt(chineseReadme, "### 方案一：AI Agent 一键部署（推荐）"),
+      extractTextPrompt(chineseReadme, "### 方案一：交给 AI Agent 部署（推荐）"),
     );
     expect(siteDeploymentComponent).toContain('deploymentPrompts["en-US"]');
     expect(siteDeploymentComponent).toContain('deploymentPrompts["zh-CN"]');

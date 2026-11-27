@@ -1,21 +1,26 @@
 {
-  "version": "1.43.0",
+  "version": "2.33.0",
   "changes": {
     "en-US": [
-      "Preview attached PDFs directly in notes with continuous scrolling, zoom, fullscreen, download, external-open controls, and a compact fallback for document-heavy workflows.",
-      "Browse PDF resources visually with lazily rendered first-page thumbnails in the Assets pane, while failed or unsupported documents fall back predictably.",
-      "Keep the intended editor location stable when several images are pasted rapidly.",
-      "Make iOS download requirements clearer and improve the visual hierarchy of platform download actions.",
-      "Align editor placeholder typography with the surrounding writing experience.",
-      "Use GHCR as the documented official image source for more predictable Docker self-hosting updates."
+      "On Web and desktop, deleting a notebook also deletes its subnotebooks and moves all their notes to the trash. For self-hosted instances, upgrade the server before upgrading the desktop app.",
+      "Desktop users can create subnotebooks offline. They appear in the sidebar immediately and sync when the connection returns.",
+      "Desktop sync sends large batches of note deletions in smaller groups and can resume after a partial sync.",
+      "Desktop sync feedback opens GitHub reliably when diagnostics are long and lets you copy the full report.",
+      "The EdgeEver website adds an open-source note-taking app comparison and makes guides easier to find in English and Chinese."
     ],
     "zh-CN": [
-      "在笔记内直接预览 PDF，支持连续滚动、缩放、全屏、下载、外部打开，并可折叠为紧凑附件卡片，改善文档密集型工作流。",
-      "在资源库中通过懒加载的 PDF 首页缩略图直观浏览文档；渲染失败或不受支持时会稳定回退。",
-      "快速连续粘贴多张图片时，编辑器会稳定保持预期的插入位置。",
-      "更清楚地提示 iOS 下载所需条件，并优化各平台下载操作的视觉层级。",
-      "统一编辑器占位文字与整体写作界面的排版表现。",
-      "将 GHCR 明确为官方镜像来源，使 Docker 自托管更新路径更清晰、可预期。"
+      "Web 和桌面端删除笔记本时，会一并删除其子笔记本，并将其中的所有笔记移入回收站。自托管用户请先升级服务端，再升级桌面端。",
+      "桌面端断网时可以新建子笔记本，创建后立即显示在侧栏，恢复联网后自动同步。",
+      "桌面端分批同步大量笔记的删除操作，部分同步成功后仍可续传。",
+      "桌面端的同步反馈在诊断信息过长时仍可打开 GitHub，并可复制完整报告。",
+      "EdgeEver 官网上线开源笔记应用对比指南，并优化中英文指南入口。"
+    ],
+    "ja": [
+      "Web 版とデスクトップ版では、ノートブックを削除すると、配下のノートブックも削除され、その中のノートはすべてごみ箱に移動します。セルフホスト環境では、デスクトップアプリより先にサーバーを更新してください。",
+      "デスクトップ版でオフラインでも子ノートブックを作成できます。作成後すぐにサイドバーに表示され、再接続時に同期されます。",
+      "デスクトップ版では、大量のノート削除を小分けにして同期し、一部の同期が済んだ状態から再開できます。",
+      "デスクトップ版の同期フィードバックでは、診断情報が長くても GitHub を開けます。完全なレポートもコピーできます。",
+      "EdgeEver のサイトにオープンソースのノートアプリ比較ガイドを追加し、英語版と中国語版のガイドへの導線を改善しました。"
     ]
   }
 }

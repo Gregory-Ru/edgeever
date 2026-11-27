@@ -13,13 +13,31 @@ export const getSearchNavigationIdentity = (
   query: string,
 ) => JSON.stringify([memoId, source, query]);
 
+export const CLOSED_NOTE_SEARCH_STATE = {
+  open: false,
+  query: "",
+  replaceOpen: false,
+  replacement: "",
+  index: 0,
+} as const;
+
+export const shouldResetNoteSearchForMemoChange = (
+  previousMemoId: string | null,
+  nextMemoId: string | null,
+) => previousMemoId !== nextMemoId;
+
+export const shouldDiscardPluginNoteSearchRequest = (
+  request: { noteId: string } | null | undefined,
+  selectedMemoId: string | null | undefined,
+) => request != null && request.noteId !== selectedMemoId;
+
 export const NOTE_SEARCH_HIGHLIGHT_PLUGIN_KEY = new PluginKey("edgeever-note-search-highlight");
 
 export const getSearchMatchesFromDocument = (
   doc: Editor["state"]["doc"],
   query: string,
 ): NoteSearchMatch[] => {
-  const needle = query.trim().toLocaleLowerCase();
+  const needle = query.toLocaleLowerCase();
   if (needle.length === 0) return [];
 
   const characters: Array<{ char: string; pos: number }> = [];
@@ -81,6 +99,6 @@ export const formatNoteSearchMatchLabel = (
   query: string,
   activeIndex: number,
   matchCount: number,
-) => query.trim()
+) => query.length > 0
   ? `${matchCount > 0 ? activeIndex + 1 : 0}/${matchCount}`
   : "0/0";

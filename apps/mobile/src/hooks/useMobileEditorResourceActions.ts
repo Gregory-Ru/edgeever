@@ -1,6 +1,7 @@
 import { useCallback, type MutableRefObject } from "react";
 import { Alert } from "react-native";
 import type { createEdgeEverClient } from "@edgeever/client";
+import { RESOURCE_THUMBNAIL_DEFAULT_WIDTH } from "@edgeever/shared";
 import type { LocalTiptapEditorRef } from "../components/LocalTiptapEditor";
 import {
   openMobileResource,
@@ -10,6 +11,7 @@ import {
 } from "../lib/mobile-attachments";
 import { loadProtectedResourceDataUrl, type ProtectedResourceLoadFailure } from "../lib/mobile-protected-resources";
 import { safeDomCall } from "../lib/safe-dom-call";
+import { formatMobileCopy, getMobileCatalog, type MobileLocale } from "../lib/mobile-locale";
 
 type Client = ReturnType<typeof createEdgeEverClient> | null;
 
@@ -20,7 +22,7 @@ type Options = {
   editorRef: MutableRefObject<LocalTiptapEditorRef | null>;
   onLoadFailure: (failure: ProtectedResourceLoadFailure) => void;
   onSelect: (target: MobileResourceTarget) => void;
-  resolvedLocale: string;
+  resolvedLocale: MobileLocale;
   resourceCacheRef: MutableRefObject<Map<string, Promise<string | null>>>;
   sessionBaseUrl?: string;
   token?: string;
@@ -38,9 +40,6 @@ export const useMobileEditorResourceActions = ({
   sessionBaseUrl,
   token,
 }: Options) => {
-  const unavailable = useCallback((english: string, chinese: string) =>
-    new Error(resolvedLocale === "en-US" ? english : chinese), [resolvedLocale]);
-
   const loadEditorResource = useCallback((source: string) => {
     if (!client) return Promise.resolve(null);
     return loadProtectedResourceDataUrl(source, {
@@ -48,32 +47,33 @@ export const useMobileEditorResourceActions = ({
       cache: resourceCacheRef.current,
       getResourceBlob: client.getResourceBlob,
       onFailure: onLoadFailure,
+      thumbnailWidth: RESOURCE_THUMBNAIL_DEFAULT_WIDTH,
       token,
     });
   }, [baseUrl, client, onLoadFailure, resourceCacheRef, sessionBaseUrl, token]);
 
   const downloadResource = useCallback(async (target: MobileResourceTarget) => {
-    if (!client) throw unavailable("The attachment client is unavailable.", "当前无法读取附件。");
-    await openMobileResource(client, target);
-  }, [client, unavailable]);
+    if (!client) throw new Error(getMobileCatalog(resolvedLocale).mobile.resources.attachmentUnavailable);
+    await openMobileResource(client, target, { baseUrl: sessionBaseUrl ?? baseUrl, token });
+  }, [baseUrl, client, sessionBaseUrl, resolvedLocale, token]);
 
   const saveResourceAs = useCallback(async (target: MobileResourceTarget) => {
-    if (!client) throw unavailable("The resource client is unavailable.", "当前无法读取资源。");
-    const result = await saveMobileResourceAs(client, target);
+    if (!client) throw new Error(getMobileCatalog(resolvedLocale).mobile.common.resourceUnavailable);
+    const result = await saveMobileResourceAs(client, target, { baseUrl: sessionBaseUrl ?? baseUrl, token });
     if (result.kind === "saf") {
       Alert.alert(
-        resolvedLocale === "en-US" ? "Downloaded" : "下载成功",
-        resolvedLocale === "en-US" ? `Saved ${result.filename}` : `已保存：${result.filename}`,
+        getMobileCatalog(resolvedLocale).mobile.common.downloaded,
+        formatMobileCopy(getMobileCatalog(resolvedLocale).mobile.common.savedFile, { filename: result.filename }),
       );
     }
-  }, [client, resolvedLocale, unavailable]);
+  }, [baseUrl, client, resolvedLocale, sessionBaseUrl, token]);
 
   const requireMutableClient = useCallback(() => {
     if (!client || !canMutate()) {
-      throw unavailable("Wait for this note to sync first.", "请等待笔记同步完成。");
+      throw new Error(getMobileCatalog(resolvedLocale).mobile.resources.waitForSync);
     }
     return client;
-  }, [canMutate, client, unavailable]);
+  }, [canMutate, client, resolvedLocale]);
 
   const renameResource = useCallback(async (target: MobileResourceTarget, filename: string) => {
     const mutableClient = requireMutableClient();

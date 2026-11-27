@@ -5,6 +5,7 @@ struct LocalMemoListParams: Sendable {
     var notebookId: String? = nil
     var notebookIds: [String]? = nil
     var q: String? = nil
+    var tag: String? = nil
     var trash: Bool = false
     var sort: MemoSortMode = .updatedDesc
     var filter: MemoFilterMode = .all
@@ -69,6 +70,12 @@ final class LocalMirrorRepository: @unchecked Sendable {
         }
     }
 
+    func saveNotebook(scope: String, notebook: Notebook) throws {
+        try dbQueue.write { db in
+            try upsertNotebook(db, scope: scope, notebook: notebook)
+        }
+    }
+
     func listTags(scope: String) throws -> [TagSummary] {
         try dbQueue.read { db in
             let rows = try Row.fetchAll(
@@ -126,14 +133,45 @@ final class LocalMirrorRepository: @unchecked Sendable {
                 switch params.sort {
                 case .createdDesc: orderBy = "is_pinned DESC, created_at DESC, id DESC"
                 case .titleAsc: orderBy = "is_pinned DESC, title COLLATE NOCASE ASC, updated_at DESC, id DESC"
+                case .titleDesc: orderBy = "is_pinned DESC, title COLLATE NOCASE DESC, updated_at DESC, id DESC"
                 case .updatedDesc: orderBy = "is_pinned DESC, updated_at DESC, id DESC"
                 }
             }
 
             let whereSQL = conditions.joined(separator: " AND ")
-            let count = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mobile_memos WHERE \(whereSQL)", arguments: StatementArguments(arguments)) ?? 0
+            let tag = params.tag?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let limit = params.limit
             let offset = max(0, params.offset)
+
+            let decodeRows = { (rows: [Row]) -> [MemoSummary] in
+                var memos: [MemoSummary] = []
+                memos.reserveCapacity(rows.count)
+                for row in rows {
+                    let raw = row["data_json"] as String
+                    guard let detail = try? EdgeEverJSON.decoder.decode(MemoDetail.self, from: Data(raw.utf8)) else {
+                        #if DEBUG
+                        print("LocalMirrorRepository.listMemos: skipped undecodable memo json length=\(raw.count)")
+                        #endif
+                        continue
+                    }
+                    memos.append(detail.asSummary())
+                }
+                return memos
+            }
+
+            if !tag.isEmpty {
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: "SELECT data_json FROM mobile_memos WHERE \(whereSQL) ORDER BY \(orderBy)",
+                    arguments: StatementArguments(arguments)
+                )
+                let memos = decodeRows(rows).filter { MobileUI.memoHasExactTag(tags: $0.tags, tag: tag) }
+                let page = Array(memos.dropFirst(offset).prefix(limit))
+                let next = offset + page.count
+                return LocalMemoListResult(memos: page, totalCount: memos.count, nextOffset: next < memos.count ? next : nil)
+            }
+
+            let count = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mobile_memos WHERE \(whereSQL)", arguments: StatementArguments(arguments)) ?? 0
             var listArgs = arguments
             listArgs.append(limit)
             listArgs.append(offset)
@@ -143,18 +181,7 @@ final class LocalMirrorRepository: @unchecked Sendable {
                 arguments: StatementArguments(listArgs)
             )
             // Skip corrupt rows instead of failing the entire list (one bad data_json must not blank the feed).
-            var memos: [MemoSummary] = []
-            memos.reserveCapacity(rows.count)
-            for row in rows {
-                let raw = row["data_json"] as String
-                guard let detail = try? EdgeEverJSON.decoder.decode(MemoDetail.self, from: Data(raw.utf8)) else {
-                    #if DEBUG
-                    print("LocalMirrorRepository.listMemos: skipped undecodable memo json length=\(raw.count)")
-                    #endif
-                    continue
-                }
-                memos.append(detail.asSummary())
-            }
+            let memos = decodeRows(rows)
             let next = offset + rows.count
             return LocalMemoListResult(memos: memos, totalCount: count, nextOffset: next < count ? next : nil)
         }

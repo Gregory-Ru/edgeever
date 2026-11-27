@@ -3,7 +3,7 @@
     "name": "EdgeEver",
     "slug": "edgeever",
     "scheme": "edgeever",
-    "version": "1.43.0",
+    "version": "2.33.0",
     "runtimeVersion": {
       "policy": "appVersion"
     },
@@ -18,7 +18,6 @@
     "icon": "./assets/icon.png",
     "orientation": "default",
     "userInterfaceStyle": "light",
-    "newArchEnabled": true,
     "ios": {
       "bundleIdentifier": "org.edgeever.mobile",
       "supportsTablet": false,
@@ -33,12 +32,9 @@
     },
     "android": {
       "package": "org.edgeever.mobile",
-      "versionCode": 139,
-      "permissions": [
-        "android.permission.REQUEST_INSTALL_PACKAGES"
-      ],
+      "versionCode": 274,
       "adaptiveIcon": {
-        "backgroundColor": "#16A06E",
+        "backgroundColor": "#24CF83",
         "backgroundImage": "./assets/icon.png",
         "foregroundImage": "./assets/adaptive-icon-transparent.png"
       }
@@ -57,7 +53,7 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#16A06E",
+          "backgroundColor": "#24CF83",
           "image": "./assets/icon.png",
           "imageWidth": 180,
           "resizeMode": "contain"
@@ -79,26 +75,29 @@
         "expo-sharing",
         {
           "ios": {
-            "enabled": true,
-            "activationRule": {
-              "supportsText": true,
-              "supportsWebPageWithMaxCount": 1,
-              "supportsWebUrlWithMaxCount": 1
-            }
+            "enabled": false
           },
           "android": {
             "enabled": true,
             "multipleShareMimeTypes": [
               "text/plain",
-              "image/*"
+              "image/*",
+              "application/zip",
+              "application/x-zip-compressed",
+              "application/octet-stream"
             ],
             "singleShareMimeTypes": [
               "text/plain",
-              "image/*"
+              "image/*",
+              "application/zip",
+              "application/x-zip-compressed",
+              "application/octet-stream"
             ]
           }
         }
-      ]
+      ],
+      "expo-sqlite",
+      "expo-font"
     ],
     "experiments": {
       "typedRoutes": true

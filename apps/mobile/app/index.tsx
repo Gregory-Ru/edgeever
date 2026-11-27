@@ -1,10 +1,12 @@
 import * as SplashScreen from "expo-splash-screen";
 import { useIncomingShare } from "expo-sharing";
 import { useIsRestoring } from "@tanstack/react-query";
-import { lazy, Suspense, useEffect } from "react";
+import { lazy, Suspense, useCallback, useEffect } from "react";
 import { ActivityIndicator, StyleSheet, View } from "react-native";
 import { Text } from "../src/components/LocalizedText";
 import { LoginScreen } from "../src/screens/LoginScreen";
+import { MfaRebindScreen } from "../src/screens/MfaRebindScreen";
+import { clearAndRefreshIncomingShare } from "../src/lib/incoming-share-lifecycle";
 import { useSession } from "../src/lib/session";
 import { markStartup } from "../src/lib/startup-performance";
 import { resolveMobileThemeStyles, useMobileTheme } from "../src/lib/mobile-theme";
@@ -21,6 +23,7 @@ export default function IndexScreen() {
     error: incomingShareError,
     isResolving: isResolvingIncomingShare,
     resolvedSharedPayloads,
+    refreshSharePayloads,
     sharedPayloads,
   } = useIncomingShare();
   const incomingSharePayloads = resolvedSharedPayloads.length > 0
@@ -29,6 +32,9 @@ export default function IndexScreen() {
   const isWaitingForBinaryShareResolution = !incomingShareError
     && resolvedSharedPayloads.length === 0
     && sharedPayloads.some((payload) => payload.shareType !== "text" && payload.shareType !== "url");
+  const handleIncomingShareHandled = useCallback(() => {
+    void clearAndRefreshIncomingShare(clearSharedPayloads, refreshSharePayloads);
+  }, [clearSharedPayloads, refreshSharePayloads]);
 
   useEffect(() => {
     if (!isLoading && !isRestoringCache) {
@@ -41,13 +47,18 @@ export default function IndexScreen() {
     return <StartupPlaceholder />;
   }
 
+  // A recovery-code session may only rebind TOTP; business APIs answer 403.
+  if (session?.mfaRebindRequired) {
+    return <MfaRebindScreen />;
+  }
+
   return session ? (
     <Suspense fallback={<StartupPlaceholder showBrand />}>
       <WorkspaceScreen
         incomingShareError={incomingShareError}
         incomingShareIsResolving={isResolvingIncomingShare || isWaitingForBinaryShareResolution}
         incomingSharePayloads={incomingSharePayloads}
-        onIncomingShareHandled={clearSharedPayloads}
+        onIncomingShareHandled={handleIncomingShareHandled}
       />
     </Suspense>
   ) : (

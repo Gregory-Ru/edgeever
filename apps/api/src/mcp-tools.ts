@@ -1,3 +1,149 @@
+import { posterPatchInputSchema, posterOperationsInputSchema } from "./mcp-poster-schema";
+import { ARCHITECTURE_RESOURCE_ICONS, INFOGRAPHIC_NOTE_TEMPLATES, POSTER_FORMATS, POSTER_TEMPLATES, POSTER_TEMPLATE_SELECTION_INSTRUCTION, TABLE_FIELD_TYPES } from "@edgeever/shared";
+
+const DIAGRAM_IR_NODE_TYPES = [
+  "topic",
+  "process",
+  "decision",
+  "start",
+  "end",
+  "terminator",
+  "client",
+  "frontend",
+  "service",
+  "database",
+  "storage",
+  "queue",
+  "security",
+  "external",
+  "boundary",
+] as const;
+
+const diagramNodeProperties = {
+  id: { type: "string", minLength: 1, maxLength: 100 },
+  label: { type: "string", maxLength: 500 },
+  type: { type: "string", enum: [...DIAGRAM_IR_NODE_TYPES] },
+  parentId: { type: "string", minLength: 1, maxLength: 100 },
+  resourceIcon: { type: "string", enum: [...ARCHITECTURE_RESOURCE_ICONS] },
+};
+
+const diagramNodeSchema = {
+  type: "object",
+  required: ["id", "label"],
+  additionalProperties: false,
+  properties: diagramNodeProperties,
+};
+
+const diagramEdgeProperties = {
+  source: { type: "string", minLength: 1, maxLength: 100 },
+  target: { type: "string", minLength: 1, maxLength: 100 },
+  label: { type: "string", maxLength: 500 },
+  type: { type: "string", enum: ["dependency", "request", "async", "data"] },
+  bidirectional: { type: "boolean" },
+};
+
+const diagramEdgeSchema = {
+  type: "object",
+  required: ["source", "target"],
+  additionalProperties: false,
+  properties: diagramEdgeProperties,
+};
+
+const mutableDiagramEdgeSchema = {
+  ...diagramEdgeSchema,
+  properties: {
+    id: { type: "string", minLength: 1, maxLength: 100 },
+    ...diagramEdgeProperties,
+  },
+};
+
+const tableFieldSchema = {
+  type: "object",
+  required: ["name", "type"],
+  additionalProperties: false,
+  properties: {
+    name: { type: "string", minLength: 1, maxLength: 80 },
+    type: { type: "string", enum: [...TABLE_FIELD_TYPES] },
+    options: { type: "array", maxItems: 40, items: { type: "string", minLength: 1, maxLength: 80 } },
+  },
+};
+
+const infographicLabel = {
+  type: "object",
+  additionalProperties: false,
+  required: ["label"],
+  properties: {
+    label: { type: "string", minLength: 1, maxLength: 160 },
+    desc: { type: "string", maxLength: 240 },
+  },
+};
+
+const infographicChild = {
+  type: "object",
+  additionalProperties: false,
+  required: ["label"],
+  properties: {
+    label: { type: "string", minLength: 1, maxLength: 160 },
+    desc: { type: "string", maxLength: 240 },
+    children: { type: "array", maxItems: 8, items: infographicLabel },
+  },
+};
+
+const infographicDataSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["title"],
+  properties: {
+    title: { type: "string", minLength: 1, maxLength: 160 },
+    desc: { type: "string", maxLength: 240 },
+    values: {
+      type: "array",
+      maxItems: 12,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["label", "value"],
+        properties: {
+          label: { type: "string", minLength: 1, maxLength: 80 },
+          value: { type: "number" },
+        },
+      },
+    },
+    compares: { type: "array", maxItems: 4, items: infographicChild },
+    sequences: { type: "array", maxItems: 12, items: infographicLabel },
+    lists: { type: "array", maxItems: 12, items: infographicLabel },
+    root: infographicChild,
+    nodes: {
+      type: "array",
+      maxItems: 12,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "label"],
+        properties: {
+          id: { type: "string", minLength: 1, maxLength: 40 },
+          label: { type: "string", minLength: 1, maxLength: 80 },
+          desc: { type: "string", maxLength: 240 },
+        },
+      },
+    },
+    relations: {
+      type: "array",
+      maxItems: 24,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["from", "to"],
+        properties: {
+          from: { type: "string", minLength: 1, maxLength: 40 },
+          to: { type: "string", minLength: 1, maxLength: 40 },
+          direction: { type: "string", maxLength: 20 },
+        },
+      },
+    },
+  },
+};
+
 const MCP_TOOL_DEFINITIONS = [
   {
     name: "get_current_user",
@@ -11,7 +157,7 @@ const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "search_memos",
-    description: "Search active EdgeEver memos by text, tag, notebook, time range, pin state, or resource presence.",
+    description: "Search active EdgeEver memos by text, tag, notebook, time range, pin state, resource presence, or poster type. Results retain their excerpt and add a snippet of up to 200 characters when the query or its terms can be located in the body. Snippets may omit surrounding conditions; read the memo when more context is needed. Use poster=true to find editable poster notes (海报笔记); do not search for the word 海报 to identify the type. query is optional. For recently created or added notes, pass createdAfter and omit query; do not put this week/最近/新增 in query. Time bounds accept YYYY-MM-DD or ISO date-time.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -19,19 +165,20 @@ const MCP_TOOL_DEFINITIONS = [
         query: { type: "string" },
         notebookId: { type: "string" },
         tags: { type: "array", items: { type: "string" } },
-        createdAfter: { type: "string", format: "date-time" },
-        createdBefore: { type: "string", format: "date-time" },
-        updatedAfter: { type: "string", format: "date-time" },
-        updatedBefore: { type: "string", format: "date-time" },
+        createdAfter: { type: "string", description: "ISO 8601 date (YYYY-MM-DD) or date-time. Date-only means 00:00:00.000Z." },
+        createdBefore: { type: "string", description: "ISO 8601 date (YYYY-MM-DD) or date-time. Date-only means 23:59:59.999Z." },
+        updatedAfter: { type: "string", description: "ISO 8601 date (YYYY-MM-DD) or date-time. Date-only means 00:00:00.000Z." },
+        updatedBefore: { type: "string", description: "ISO 8601 date (YYYY-MM-DD) or date-time. Date-only means 23:59:59.999Z." },
         isPinned: { type: "boolean" },
         hasResources: { type: "boolean" },
+        poster: { type: "boolean", description: "true: only editable posters; false: exclude posters; omitted: all types." },
         limit: { type: "integer", minimum: 1, maximum: 50 },
       },
     },
   },
   {
     name: "list_memos",
-    description: "List EdgeEver memos with pagination. Use includeContent when full Markdown is needed.",
+    description: 'List EdgeEver memo summaries with pagination. Use poster=true to list only editable poster notes (海报笔记), false to exclude them. With includeContent=true, prose bodies are Markdown only by default. Use format="all" for legacy body fields.',
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -40,26 +187,29 @@ const MCP_TOOL_DEFINITIONS = [
         limit: { type: "integer", minimum: 1, maximum: 100 },
         offset: { type: "integer", minimum: 0 },
         includeContent: { type: "boolean" },
+        format: { type: "string", enum: ["all"], description: "Return Markdown, plain text, and editor JSON for prose when includeContent is true." },
         includeDeleted: { type: "boolean" },
+        poster: { type: "boolean", description: "Filter by editable poster type before pagination." },
       },
     },
   },
   {
     name: "get_memo",
-    description: "Read a memo with Markdown content.",
+    description: 'Read a memo. Prose bodies are Markdown only by default. Use format="all" for legacy body fields. Specialized memos retain their existing responses.',
     inputSchema: {
       type: "object",
       required: ["memoId"],
       additionalProperties: false,
       properties: {
         memoId: { type: "string" },
+        format: { type: "string", enum: ["all"], description: "Return Markdown, plain text, and editor JSON for prose." },
         includeDeleted: { type: "boolean" },
       },
     },
   },
   {
     name: "create_memo",
-    description: "Create a memo in a notebook.",
+    description: "Create a prose Markdown memo in a notebook. To include local files, upload them first with create_resource_upload_url, put the returned Markdown in contentMarkdown and pass their resourceIds. For an editable poster/海报笔记, use create_poster_memo instead; never substitute poster-style prose.",
     inputSchema: {
       type: "object",
       required: ["notebookId"],
@@ -71,6 +221,293 @@ const MCP_TOOL_DEFINITIONS = [
         tags: { type: "array", items: { type: "string" } },
         createdAt: { type: "string", format: "date-time" },
         updatedAt: { type: "string", format: "date-time" },
+        resourceIds: {
+          type: "array",
+          maxItems: 20,
+          uniqueItems: true,
+          items: { type: "string" },
+          description: "Pending uploads from create_resource_upload_url to bind to this memo, in the same operation. Requires write:resources.",
+        },
+      },
+    },
+  },
+  {
+    name: "get_table_records",
+    description: "Read the fields and a page of records from one structured table memo. Use field IDs and record IDs for subsequent writes. Returns the memo revision for optimistic concurrency.",
+    inputSchema: {
+      type: "object", required: ["memoId"], additionalProperties: false,
+      properties: {
+        memoId: { type: "string", minLength: 1 },
+        recordId: { type: "string", minLength: 1 },
+        offset: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+      },
+    },
+  },
+  {
+    name: "create_table_memo",
+    description: "Create an editable structured table memo from a field plan. Infer field names and types from the user's request, then pass explicit fields. The table starts empty; add_table_record can populate it. Select fields require options.",
+    inputSchema: {
+      type: "object", required: ["notebookId", "title", "fields"], additionalProperties: false,
+      properties: {
+        notebookId: { type: "string", minLength: 1 },
+        title: { type: "string", minLength: 1, maxLength: 160 },
+        tags: { type: "array", maxItems: 100, items: { type: "string" } },
+        fields: { type: "array", minItems: 1, maxItems: 40, items: tableFieldSchema },
+      },
+    },
+  },
+  {
+    name: "update_table_schema",
+    description: "Apply field changes to one structured table memo. First use dryRun to preview changedCellCount and removedAttachmentCount. If existing cell values would change, pass allowDataChanges=true to execute. Operations run in order and use stable field IDs from get_table_records.",
+    inputSchema: {
+      type: "object", required: ["memoId", "expectedRevision", "operations"], additionalProperties: false,
+      properties: {
+        memoId: { type: "string", minLength: 1 },
+        expectedRevision: { type: "integer", minimum: 0 },
+        dryRun: { type: "boolean" },
+        allowDataChanges: { type: "boolean" },
+        operations: {
+          type: "array", minItems: 1, maxItems: 40,
+          items: {
+            type: "object", required: ["op"], additionalProperties: false,
+            properties: {
+              op: { type: "string", enum: ["add_field", "update_field", "remove_field"] },
+              fieldId: { type: "string", minLength: 1 },
+              field: tableFieldSchema,
+              changes: {
+                type: "object", minProperties: 1, additionalProperties: false,
+                properties: tableFieldSchema.properties,
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+  {
+    name: "add_table_record",
+    description: "Add one record to an existing structured table memo. cells maps field IDs to values; attachment fields accept arrays of resource IDs already uploaded to this memo. Pass the revision returned by get_table_records.",
+    inputSchema: {
+      type: "object", required: ["memoId", "expectedRevision", "cells"], additionalProperties: false,
+      properties: {
+        memoId: { type: "string", minLength: 1 },
+        expectedRevision: { type: "integer", minimum: 0 },
+        cells: { type: "object", additionalProperties: true },
+      },
+    },
+  },
+  {
+    name: "update_table_record",
+    description: "Update selected cells of one record in a structured table memo. Other cells remain unchanged. Attachment fields accept arrays of resource IDs already uploaded to this memo.",
+    inputSchema: {
+      type: "object", required: ["memoId", "recordId", "expectedRevision", "cells"], additionalProperties: false,
+      properties: {
+        memoId: { type: "string", minLength: 1 },
+        recordId: { type: "string", minLength: 1 },
+        expectedRevision: { type: "integer", minimum: 0 },
+        cells: { type: "object", minProperties: 1, additionalProperties: true },
+      },
+    },
+  },
+  {
+    name: "delete_table_record",
+    description: "Delete one record from a structured table memo by record ID. This also releases attachments used only by the removed record.",
+    inputSchema: {
+      type: "object", required: ["memoId", "recordId", "expectedRevision"], additionalProperties: false,
+      properties: {
+        memoId: { type: "string", minLength: 1 },
+        recordId: { type: "string", minLength: 1 },
+        expectedRevision: { type: "integer", minimum: 0 },
+      },
+    },
+  },
+  {
+    name: "create_infographic_memo",
+    description:
+      "Create an AntV infographic note (信息图). Use this for 信息图, infographic, 占比, 构成, 饼图, 柱状图, 折线图, 对比, 四象限, 时间线, and a process infographic. Do not use create_diagram_memo, create_memo, or a mind map. Use chart-pie-donut-plain-text with data.values for a share or 占比; chart-column-simple for columns; chart-line-plain-text for a trend; compare-binary-horizontal-badge-card-vs for two subjects with matched children; compare-quadrant-quarter-simple-card for four quadrants; sequence-timeline-rounded-rect-node for a timeline; sequence-steps-simple for steps; list-grid-simple for a parallel list; hierarchy-tree-tech-style-capsule-item for a tree; relation-network-simple-circle-node for a network. Fill only the data array that matches the template. data.title is the note title. If the user did not supply the figures, say in data.desc that the values are illustrative and are not an official disclosure. 思维导图, 流程图, and 架构图 still use create_diagram_memo.",
+    inputSchema: {
+      type: "object",
+      required: ["notebookId", "template", "data"],
+      additionalProperties: false,
+      properties: {
+        notebookId: { type: "string", minLength: 1 },
+        title: { type: "string", maxLength: 160 },
+        template: { type: "string", enum: [...INFOGRAPHIC_NOTE_TEMPLATES] },
+        data: infographicDataSchema,
+        tags: { type: "array", maxItems: 100, items: { type: "string" } },
+      },
+    },
+  },
+  {
+    name: "create_diagram_memo",
+    description:
+      "Create an editable visual diagram memo from a semantic graph; EdgeEver generates node sizes, coordinates, edge IDs, and a deterministic layout. Mind maps and flowcharts always start with the default plain theme; any supplied theme is ignored for those kinds. For mind maps, omit node type and use parentId for hierarchy. Flowchart node types are process, decision, start, or end. Architecture node types are client, frontend, service, database, storage, queue, security, external, or boundary; boundary nodes contain components through those components' parentId and cannot be edge endpoints. Give every architecture boundary at least one contained component, or omit the boundary rather than creating an empty section.",
+    inputSchema: {
+      type: "object",
+      required: ["notebookId", "kind", "nodes"],
+      additionalProperties: false,
+      properties: {
+        notebookId: { type: "string", minLength: 1 },
+        title: { type: "string", maxLength: 160 },
+        kind: { type: "string", enum: ["mind-map", "flowchart", "architecture"] },
+        theme: { type: "string", description: "Color scheme for architecture diagrams. Mind maps and flowcharts always start with the default plain theme.", enum: ["plain", "brand", "sun", "wa", "island", "rose", "mint", "cosmos", "tea", "naive", "macaron", "ocean", "ink", "classic", "paper"] },
+        structure: { type: "string", enum: ["map", "line", "capsule", "box", "circle", "ellipse", "hexagon", "logic", "tree", "brace", "org", "timeline", "fishbone"] },
+        layout: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            direction: { type: "string", enum: ["left-to-right", "top-to-bottom"] },
+          },
+        },
+        tags: { type: "array", maxItems: 100, items: { type: "string" } },
+        nodes: {
+          type: "array",
+          minItems: 1,
+          maxItems: 200,
+          items: diagramNodeSchema,
+        },
+        edges: {
+          type: "array",
+          maxItems: 400,
+          items: diagramEdgeSchema,
+        },
+      },
+    },
+  },
+  {
+    name: "create_poster_memo",
+    description: POSTER_TEMPLATE_SELECTION_INSTRUCTION + " Create an editable poster note (海报笔记). Use this when asked to generate a poster, not create_memo or update_memo with poster-style prose. First plan the takeaway and content hierarchy. For explanatory topics (industry layouts, knowledge summaries, comparisons or guides), supply 3–6 concise sections with heading/body and choose layout=grid for categories or layout=list for steps. Do not reduce an informative topic to a title and generic subtitle. Use supplied note content when referenced; do not invent statistics, sources or brand relationships. For quotes, slogans or an explicitly minimal cover, omit sections. Optional badge/footer require sections. EdgeEver compiles editable elements and fits text to the selected format. Do not inspect other notes or local files to reverse-engineer the poster format. If this tool fails, report the error; never silently substitute an ordinary Markdown note. Use get_poster then update_poster only for subsequent edits.",
+    inputSchema: {
+      type: "object", required: ["notebookId", "title", "heading"], additionalProperties: false,
+      properties: {
+        notebookId: { type: "string", minLength: 1 }, title: { type: "string", minLength: 1, maxLength: 160 },
+        heading: { type: "string", minLength: 1, maxLength: 80 }, subtitle: { type: "string", maxLength: 240 },
+        layout: { type: "string", enum: ["auto", "grid", "list"], description: "With sections: grid for categories/comparisons, list for ordered steps; auto adapts to canvas aspect ratio." },
+        badge: { type: "string", maxLength: 24, description: "Optional short topic label; requires sections." },
+        footer: { type: "string", maxLength: 100, description: "Optional takeaway or supplied source; requires sections. Never invent attribution." },
+        sections: { type: "array", minItems: 2, maxItems: 6, description: "Main content for informative posters. Each section must convey a distinct useful point, not repeat the subtitle.", items: { type: "object", additionalProperties: false, required: ["heading", "body"], properties: { heading: { type: "string", minLength: 1, maxLength: 32 }, body: { type: "string", minLength: 1, maxLength: 120 } } } },
+        template: { type: "string", enum: [...POSTER_TEMPLATES], description: "Basic server style ID from templates in get_poster_capabilities; select using its zhUse/enUse. Full browser designs use request_poster_render.templateId." },
+        format: { type: "string", enum: POSTER_FORMATS.map(format => format.id) },
+        tags: { type: "array", maxItems: 100, items: { type: "string" } },
+      },
+    },
+  },
+  {
+    name: "request_poster_render",
+    description: "Queue a fresh PNG preview on an online desktop/Web client. Read get_poster and pass expectedRevision. Optional templateId applies a full browser design template, preserving additional decorations; use for the initial design of a new poster, or an explicitly requested template change to an existing poster. Requires write:memos and write:resources. Returns a job, not an image. No online client means pending; query get_poster_render_job and only claim rendered after completed, then get_poster_preview. Pending expires after 10 minutes; rendering after 2 minutes. Do not busy-poll.",
+    inputSchema: { type: "object", required: ["memoId", "expectedRevision"], additionalProperties: false, properties: { memoId: { type: "string", minLength: 1 }, expectedRevision: { type: "integer", minimum: 0 }, templateId: { type: "string", description: "ID from browserDesignTemplates in get_poster_capabilities" } } },
+  },
+  {
+    name: "get_poster_render_job",
+    description: "Read client render status: pending, rendering, completed or failed. Completion provides resultRevision; read get_poster_preview for the current image. A pending task needs an online desktop/Web workspace. Poll at intervals of at least 5 seconds, never loop rapidly or claim success early.",
+    inputSchema: { type: "object", required: ["jobId"], additionalProperties: false, properties: { jobId: { type: "string", minLength: 1 } } },
+  },
+  {
+    name: "get_poster_capabilities",
+    description: "Read before creating a poster. Discover supported poster templates with bilingual zhUse/enUse descriptions and recommended platform IDs (fit), fonts, platform dimensions, limits, detailed editing fields, operations and rendering/export availability. Read before designing or guessing parameter values.",
+    inputSchema: { type: "object", additionalProperties: false, properties: {} },
+  },
+  {
+    name: "get_poster_preview",
+    description: "Read the current saved rendered preview of a poster. Returns available=false when it has not been rendered after edits. Never treat source data or an old preview as current. For a fresh image call request_poster_render; an online desktop/Web workspace renders it.",
+    inputSchema: { type: "object", required: ["memoId"], additionalProperties: false, properties: { memoId: { type: "string", minLength: 1 } } },
+  },
+  {
+    name: "export_poster",
+    description: "Export a poster's editable JSON source or its current saved preview image. This does not render a new image; saved_preview fails clearly when no current browser-rendered preview exists. Return the source as a .json file, not as a raster image. Image URLs require normal authenticated resource access.",
+    inputSchema: { type: "object", required: ["memoId", "format"], additionalProperties: false, properties: { memoId: { type: "string", minLength: 1 }, format: { type: "string", enum: ["source", "saved_preview"] } } },
+  },
+  {
+    name: "get_poster",
+    description: "Read an editable poster's canvas, element IDs, text, colors and geometry. Read before update_poster; never decode or replace poster Markdown.",
+    inputSchema: { type: "object", required: ["memoId"], additionalProperties: false, properties: { memoId: { type: "string", minLength: 1 } } },
+  },
+  {
+    name: "update_poster",
+    description: "Edit an existing poster: typography, image crop, shapes, strokes, shadows, visibility, elements, layers, groups, canvas and platform sizes. Read get_poster_capabilities for supported fields and operation arguments. Edits run first, operations next in order, resize last. Use operations lock=false in a separate call before editing locked elements. apply_template replaces all elements and is only for an explicit template change. Image resource IDs must belong to this poster. Preserve unmentioned elements and locked elements. Read get_poster first and pass its expectedRevision. Use dryRun to validate without saving. Changes invalidate the saved preview; call request_poster_render to have an online desktop/Web client render a fresh one.",
+    inputSchema: {
+      type: "object", required: ["memoId", "expectedRevision"], additionalProperties: false,
+      properties: {
+        memoId: { type: "string", minLength: 1 }, expectedRevision: { type: "integer", minimum: 0 }, dryRun: { type: "boolean" },
+        background: { type: "string", pattern: "^#[0-9a-fA-F]{6}$" },
+        backgroundGradient: { type: ["object", "null"], additionalProperties: false, required: ["kind", "from", "to"], properties: {
+          kind: { type: "string", enum: ["linear", "radial"] }, from: { type: "string", pattern: "^#[0-9a-fA-F]{6}$" }, to: { type: "string", pattern: "^#[0-9a-fA-F]{6}$" }, angle: { type: "number", minimum: -360, maximum: 360 },
+        } },
+        canvas: { type: "object", required: ["width", "height"], additionalProperties: false, properties: {
+          width: { type: "integer", minimum: 320, maximum: 4096 }, height: { type: "integer", minimum: 320, maximum: 4096 }, scaleElements: { type: "boolean" },
+        } },
+        platform: { type: "string", description: "Platform ID from get_poster_capabilities. Resizes the canvas and scales elements. Do not combine with canvas." },
+        operations: posterOperationsInputSchema,
+        edits: { type: "array", maxItems: 100, items: {
+          type: "object", required: ["id", "patch"], additionalProperties: false,
+          properties: { id: { type: "string", minLength: 1 }, patch: posterPatchInputSchema,
+          },
+        } },
+      },
+    },
+  },
+  {
+    name: "get_diagram",
+    description:
+      "Read an editable diagram as a semantic graph. Coordinates and dimensions are omitted by default; set includeLayout only for an explicit visual-layout task.",
+    inputSchema: {
+      type: "object",
+      required: ["memoId"],
+      additionalProperties: false,
+      properties: {
+        memoId: { type: "string", minLength: 1 },
+        includeLayout: { type: "boolean", description: "Include node coordinates and dimensions. Defaults to false." },
+      },
+    },
+  },
+  {
+    name: "update_diagram",
+    description:
+      "Apply validated semantic operations to an existing diagram while preserving unaffected authored layout. Use expectedRevision to prevent concurrent overwrites. Set reflow to all only when the user explicitly wants a complete automatic layout.",
+    inputSchema: {
+      type: "object",
+      required: ["memoId", "expectedRevision", "operations"],
+      additionalProperties: false,
+      properties: {
+        memoId: { type: "string", minLength: 1 },
+        expectedRevision: { type: "integer", minimum: 0 },
+        dryRun: { type: "boolean" },
+        reflow: { type: "string", enum: ["preserve", "all"] },
+        operations: {
+          type: "array",
+          minItems: 1,
+          maxItems: 100,
+          items: {
+            type: "object",
+            required: ["op"],
+            additionalProperties: false,
+            properties: {
+              op: {
+                type: "string",
+                enum: ["add_node", "update_node", "remove_node", "add_edge", "update_edge", "remove_edge"],
+              },
+              node: diagramNodeSchema,
+              nodeId: { type: "string", minLength: 1 },
+              edge: mutableDiagramEdgeSchema,
+              edgeId: { type: "string", minLength: 1 },
+              changes: {
+                type: "object",
+                additionalProperties: false,
+                properties: {
+                  label: { type: "string", maxLength: 500 },
+                  type: { type: "string", enum: [...DIAGRAM_IR_NODE_TYPES] },
+                  parentId: { type: "string", maxLength: 100 },
+                  resourceIcon: { type: "string", enum: [...ARCHITECTURE_RESOURCE_ICONS] },
+                  source: { type: "string", minLength: 1, maxLength: 100 },
+                  target: { type: "string", minLength: 1, maxLength: 100 },
+                  bidirectional: { type: "boolean" },
+                },
+              },
+              cascade: { type: "boolean" },
+            },
+          },
+        },
       },
     },
   },
@@ -120,7 +557,7 @@ const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "update_memo",
-    description: "Update memo title, Markdown, tags, notebook, or pinned state.",
+    description: "Update memo title, Markdown, tags, notebook, or pinned state, and bind pending uploads with resourceIds. To generate an editable poster/海报笔记, call create_poster_memo; to edit one, use get_poster then update_poster. Never manually encode poster source or replace a poster request with ordinary prose.",
     inputSchema: {
       type: "object",
       required: ["memoId"],
@@ -135,12 +572,19 @@ const MCP_TOOL_DEFINITIONS = [
         expectedRevision: { type: "integer", minimum: 0 },
         createdAt: { type: "string", format: "date-time" },
         updatedAt: { type: "string", format: "date-time" },
+        resourceIds: {
+          type: "array",
+          maxItems: 20,
+          uniqueItems: true,
+          items: { type: "string" },
+          description: "Pending uploads from create_resource_upload_url to bind to this memo, in the same operation. Requires write:resources.",
+        },
       },
     },
   },
   {
     name: "trash_memos",
-    description: "Move one or more active memos to trash. Use dryRun to preview affected memos.",
+    description: "Move one or more active memos, including editable posters, to trash. This is recoverable through restore_memos. Find the exact IDs with search_memos or list_memos (poster=true for posters); never guess IDs. Use dryRun to preview affected memos.",
     inputSchema: {
       type: "object",
       required: ["memoIds"],
@@ -250,7 +694,7 @@ const MCP_TOOL_DEFINITIONS = [
   {
     name: "upload_memo_image",
     description:
-      "Upload a base64-encoded image resource to a memo and return Markdown that can be inserted into memo content. Images are stored as provided; server-side compression is disabled to avoid Cloudflare Images quota usage.",
+      "Upload a base64-encoded image resource to a memo and return Markdown that can be inserted into memo content. Images are stored as provided; server-side compression is disabled to avoid Cloudflare Images quota usage. For a file on disk, prefer create_resource_upload_url.",
     inputSchema: {
       type: "object",
       required: ["memoId", "mimeType", "dataBase64"],
@@ -258,15 +702,32 @@ const MCP_TOOL_DEFINITIONS = [
       properties: {
         memoId: { type: "string" },
         filename: { type: "string" },
-        mimeType: { type: "string", enum: ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"] },
+        mimeType: { type: "string", enum: ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"] },
         dataBase64: { type: "string" },
         alt: { type: "string" },
       },
     },
   },
   {
+    name: "create_resource_upload_url",
+    description:
+      "Create a single-use URL to upload a local image or attachment (up to 100 MiB) without sending its bytes through a tool call and without an existing memo. Run the returned curl command from a shell that can read the file, replacing <path-to-file>; the request must send exactly byteSize bytes of mimeType content. The URL expires after 15 minutes. The PUT response contains resourceId, an authenticated url and Markdown; then pass the Markdown in contentMarkdown and the resourceId in resourceIds to create_memo, or to update_memo for an existing memo. Unbound uploads are deleted after 24 hours.",
+    inputSchema: {
+      type: "object",
+      required: ["kind", "mimeType", "byteSize"],
+      additionalProperties: false,
+      properties: {
+        kind: { type: "string", enum: ["image", "attachment"] },
+        mimeType: { type: "string" },
+        filename: { type: "string" },
+        byteSize: { type: "integer", minimum: 1, maximum: 104857600 },
+        label: { type: "string", description: "Image alt text or attachment link label used in the returned Markdown." },
+      },
+    },
+  },
+  {
     name: "upload_memo_attachment",
-    description: "Upload a base64-encoded attachment resource to a memo and return Markdown link text that can be inserted into memo content.",
+    description: "Upload a base64-encoded attachment resource to a memo and return Markdown link text that can be inserted into memo content. For a file on disk, prefer create_resource_upload_url.",
     inputSchema: {
       type: "object",
       required: ["memoId", "filename", "mimeType", "dataBase64"],
@@ -341,6 +802,19 @@ const MCP_TOOL_DEFINITIONS = [
         notebookId: { type: "string" },
         parentId: { type: ["string", "null"] },
         sortOrder: { type: "integer" },
+      },
+    },
+  },
+  {
+    name: "delete_notebook",
+    description: "Soft-delete a notebook and all its empty descendants. Refuses deletion if any active note exists in the subtree; never deletes notes. The default inbox is protected. Resolve paths with resolve_notebook_path first and use the exact notebookId. Use dryRun to preview affected notebook IDs without changes. Concurrent changes require a fresh preview and retry.",
+    inputSchema: {
+      type: "object",
+      required: ["notebookId"],
+      additionalProperties: false,
+      properties: {
+        notebookId: { type: "string", minLength: 1, description: "Exact EdgeEver notebook ID obtained from a unique path resolution or lookup." },
+        dryRun: { type: "boolean", description: "Preview the empty subtree without deleting it." },
       },
     },
   },
@@ -470,7 +944,6 @@ const MCP_TOOL_DEFINITIONS = [
       type: "object",
       required: ["name"],
       additionalProperties: false,
-      anyOf: [{ required: ["memoId"] }, { required: ["contentMarkdown"] }],
       properties: {
         name: { type: "string", minLength: 1, maxLength: 160 },
         description: { type: "string", maxLength: 500 },
@@ -488,13 +961,6 @@ const MCP_TOOL_DEFINITIONS = [
       type: "object",
       required: ["templateId"],
       additionalProperties: false,
-      anyOf: [
-        { required: ["name"] },
-        { required: ["description"] },
-        { required: ["title"] },
-        { required: ["contentMarkdown"] },
-        { required: ["tags"] },
-      ],
       properties: {
         templateId: { type: "string", minLength: 1 },
         name: { type: "string", minLength: 1, maxLength: 160 },
@@ -578,13 +1044,6 @@ const MCP_TOOL_DEFINITIONS = [
       type: "object",
       required: ["instructionId"],
       additionalProperties: false,
-      anyOf: [
-        { required: ["name"] },
-        { required: ["description"] },
-        { required: ["instruction"] },
-        { required: ["parameterKind"] },
-        { required: ["resultMode"] },
-      ],
       properties: {
         instructionId: { type: "string", minLength: 1 },
         name: { type: "string", minLength: 1, maxLength: 80 },
@@ -626,6 +1085,13 @@ const READ_ONLY_MCP_TOOLS = new Set([
   "search_memos",
   "list_memos",
   "get_memo",
+  "get_table_records",
+  "get_diagram",
+  "get_poster",
+  "get_poster_capabilities",
+  "get_poster_render_job",
+  "get_poster_preview",
+  "export_poster",
   "list_memo_resources",
   "list_resources",
   "list_memo_revisions",
@@ -642,11 +1108,16 @@ const READ_ONLY_MCP_TOOLS = new Set([
 ]);
 const NON_DESTRUCTIVE_MCP_TOOLS = new Set([
   "create_memo",
+  "create_table_memo",
+  "create_diagram_memo",
+  "create_infographic_memo",
+  "create_poster_memo",
   "import_memos",
   "restore_memos",
   "move_memos",
   "add_tags_to_memos",
   "upload_memo_image",
+  "create_resource_upload_url",
   "upload_memo_attachment",
   "move_notebook",
   "create_notebook",
@@ -659,6 +1130,7 @@ const NON_DESTRUCTIVE_MCP_TOOLS = new Set([
   "restore_default_ai_instructions",
 ]);
 const IDEMPOTENT_MCP_TOOLS = new Set([
+  "delete_notebook",
   "restore_memos",
   "move_memos",
   "add_tags_to_memos",

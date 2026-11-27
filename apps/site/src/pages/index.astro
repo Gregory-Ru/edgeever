@@ -6,8 +6,10 @@ import Hero from "@/components/hero.astro";
 import Logos from "@/components/logos.astro";
 import MarqueeShowcase from "@/components/marquee-showcase.astro";
 import Layout from "@/layouts/Layout.astro";
+import { siteCopy } from "@/i18n";
 
 const siteUrl = new URL(Astro.url.pathname, Astro.site).toString();
+const description = siteCopy["zh-CN"].layout.defaultDescription;
 
 const homeJsonLd = [
   {
@@ -16,8 +18,7 @@ const homeJsonLd = [
     name: "EdgeEver",
     url: siteUrl,
     inLanguage: "zh-CN",
-    description:
-      "EdgeEver 是一个开源、自托管、Cloudflare-native 的现代笔记工作区。",
+    description,
   },
   {
     "@context": "https://schema.org",
@@ -26,15 +27,14 @@ const homeJsonLd = [
     url: siteUrl,
     codeRepository: "https://github.com/tianma-if/edgeever",
     applicationCategory: "ProductivityApplication",
-    operatingSystem: "Web",
+    operatingSystem: "macOS, Windows, Linux, iOS, Android, Web, Chrome, Edge, Firefox",
     isAccessibleForFree: true,
-    description:
-      "EdgeEver 是一个开源、自托管、Cloudflare-native 的现代笔记工作区，保留经典印象笔记三栏体验，并提供 REST API、OpenAPI schema 和 MCP endpoint。",
+    description,
   },
 ];
 ---
 
-<Layout title="" jsonLd={homeJsonLd}>
+<Layout title="" jsonLd={homeJsonLd} localeRedirect={false}>
   <Container>
     <Hero />
     <MarqueeShowcase />

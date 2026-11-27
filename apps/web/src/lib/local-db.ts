@@ -1,6 +1,13 @@
 import type { MemoDetail, MemoRevision, MemoTemplate, Notebook, ResourceListItem, TiptapDoc } from "@edgeever/shared";
 import Dexie, { type Table } from "dexie";
 
+export const LOCAL_DATABASE_INTERRUPTED_EVENT = "edgeever:local-database-interrupted";
+
+const notifyLocalDatabaseInterrupted = (reason: "blocked" | "versionchange") => {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(LOCAL_DATABASE_INTERRUPTED_EVENT, { detail: { reason } }));
+};
+
 export type LocalDraft = {
   memoId: string;
   expectedRevision?: number;
@@ -35,6 +42,7 @@ export type MemoCreateSyncPayload = {
   temporaryId: string;
   notebookId: string;
   title: string;
+  contentJson?: TiptapDoc;
   contentMarkdown?: string;
   tags: string[];
   createdAt: string;
@@ -50,7 +58,7 @@ export type MemoRestoreSyncPayload = {
   memoId: string;
 };
 
-export type LocalActionKind = "tag.rename" | "tag.delete" | "memo.moveBatch" | "memo.deleteBatch" | "memo.emptyTrash" | "memo.pinBatch" | "memo.merge" | "notebook.create" | "notebook.update" | "notebook.delete" | "template.create" | "template.update" | "template.delete" | "resource.create";
+export type LocalActionKind = "tag.rename" | "tag.delete" | "memo.moveBatch" | "memo.deleteBatch" | "memo.emptyTrash" | "memo.pinBatch" | "memo.merge" | "notebook.create" | "notebook.update" | "notebook.delete" | "notebook.trash" | "template.create" | "template.update" | "template.delete" | "resource.create";
 export type LocalActionPayload = Record<string, unknown>;
 
 export type SyncQueueStatus = "pending" | "syncing" | "conflict" | "error";
@@ -103,6 +111,8 @@ class EdgeEverLocalDb extends Dexie {
 
   constructor() {
     super("edgeever-local");
+    this.on("blocked", () => notifyLocalDatabaseInterrupted("blocked"));
+    this.on("versionchange", () => notifyLocalDatabaseInterrupted("versionchange"));
     this.version(1).stores({
       drafts: "memoId, updatedAt",
     });

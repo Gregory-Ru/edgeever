@@ -1,14 +1,20 @@
 import { Database } from "bun:sqlite";
 import { mkdir, readdir, readFile } from "node:fs/promises";
-import { dirname, extname, join, normalize, relative, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { hasBootstrapCredential } from "../apps/api/src/auth-bootstrap.ts";
 import { isUnauthenticatedAccessEnabled } from "../apps/api/src/auth-state.ts";
+import { isEdgeEverAppPath } from "../apps/api/src/app-paths.ts";
 import { fetchEdgeEverApp } from "../apps/api/src/index.ts";
+import { isNotebookSitePagePath, renderNotebookSitePage } from "../apps/api/src/notebook-site-page.ts";
+import { isPublicMemoSharePagePath, renderPublicMemoSharePage } from "../apps/api/src/share-page.ts";
+import { nodePublicFetch } from "../apps/api/src/node-public-network.ts";
 import { createSelfHostedStorageAdapter } from "../apps/api/src/self-hosted-storage-adapter.ts";
-import { createS3CompatibleStorageAdapter } from "../apps/api/src/s3-compatible-storage-adapter.ts";
 import { resolveSelfHostedConfig } from "./self-hosted-config.mjs";
-import { loadSelfHostedEnvironment } from "./self-hosted-secrets.mjs";
+import { createSelfHostedImageThumbnailAdapter } from "./self-hosted-image-thumbnail.mjs";
+import { createSelfHostedPosterRenderEvents } from "./self-hosted-poster-render-events.mjs";
+import { ensureSelfHostedCredentialSecrets, loadSelfHostedEnvironment } from "./self-hosted-secrets.mjs";
+import { serveSelfHostedStatic } from "./self-hosted-static.mjs";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const runtimeEnvironment = await loadSelfHostedEnvironment(process.env);
@@ -17,6 +23,7 @@ const { dataDirectory, databaseFile, resourcesDirectory, webDirectory } = config
 
 await mkdir(dataDirectory, { recursive: true });
 await mkdir(resourcesDirectory, { recursive: true });
+await ensureSelfHostedCredentialSecrets(dataDirectory, runtimeEnvironment);
 const sqlite = new Database(databaseFile, { create: true });
 sqlite.exec("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;");
 
@@ -61,74 +68,57 @@ if (
   );
 }
 
+await ensureSelfHostedCredentialSecrets(dataDirectory, runtimeEnvironment, { generateIfMissing: true });
+
 const storage = config.storageBackend === "s3"
-  ? createS3CompatibleStorageAdapter(sqlite, {
-      bucket: runtimeEnvironment.EDGE_EVER_S3_BUCKET ?? "",
-      region: runtimeEnvironment.EDGE_EVER_S3_REGION,
-      endpoint: runtimeEnvironment.EDGE_EVER_S3_ENDPOINT,
-      accessKeyId: runtimeEnvironment.EDGE_EVER_S3_ACCESS_KEY_ID,
-      secretAccessKey: runtimeEnvironment.EDGE_EVER_S3_SECRET_ACCESS_KEY,
-      forcePathStyle: runtimeEnvironment.EDGE_EVER_S3_FORCE_PATH_STYLE
-        ? runtimeEnvironment.EDGE_EVER_S3_FORCE_PATH_STYLE === "true"
-        : undefined,
-    })
+  ? (
+      await import("../apps/api/src/s3-compatible-storage-adapter.ts")
+    ).createS3CompatibleStorageAdapter(sqlite, {
+        bucket: runtimeEnvironment.EDGE_EVER_S3_BUCKET ?? "",
+        region: runtimeEnvironment.EDGE_EVER_S3_REGION,
+        endpoint: runtimeEnvironment.EDGE_EVER_S3_ENDPOINT,
+        accessKeyId: runtimeEnvironment.EDGE_EVER_S3_ACCESS_KEY_ID,
+        secretAccessKey: runtimeEnvironment.EDGE_EVER_S3_SECRET_ACCESS_KEY,
+        forcePathStyle: runtimeEnvironment.EDGE_EVER_S3_FORCE_PATH_STYLE
+          ? runtimeEnvironment.EDGE_EVER_S3_FORCE_PATH_STYLE === "true"
+          : undefined,
+      })
   : createSelfHostedStorageAdapter(sqlite, resourcesDirectory);
 const env = {
   storage,
+  publicNetworkFetch: nodePublicFetch,
+  resizeImageThumbnail: createSelfHostedImageThumbnailAdapter(),
   EDGE_EVER_AUTH_USERNAME: runtimeEnvironment.EDGE_EVER_AUTH_USERNAME ?? "admin",
   EDGE_EVER_RUNTIME: "self-hosted-bun",
+  EDGE_EVER_CONTAINER_IMAGE: runtimeEnvironment.EDGE_EVER_CONTAINER_IMAGE,
+  EDGE_EVER_DEPLOYMENT_TRIGGER: runtimeEnvironment.EDGE_EVER_DEPLOYMENT_TRIGGER,
+  EDGE_EVER_DEPLOYMENT_METHOD: runtimeEnvironment.EDGE_EVER_DEPLOYMENT_METHOD,
+  EDGE_EVER_BUILD_CREATED_AT: runtimeEnvironment.EDGE_EVER_BUILD_CREATED_AT,
+  EDGE_EVER_BUILD_TRIGGER: runtimeEnvironment.EDGE_EVER_BUILD_TRIGGER,
+  EDGE_EVER_BUILD_METHOD: runtimeEnvironment.EDGE_EVER_BUILD_METHOD,
   EDGE_EVER_AUTH_PASSWORD: runtimeEnvironment.EDGE_EVER_AUTH_PASSWORD,
   EDGE_EVER_AUTH_PASSWORD_HASH: runtimeEnvironment.EDGE_EVER_AUTH_PASSWORD_HASH,
+  EDGE_EVER_AUTH_PASSWORD_FALLBACK: runtimeEnvironment.EDGE_EVER_AUTH_PASSWORD_FALLBACK,
   EDGE_EVER_SESSION_TTL_DAYS: runtimeEnvironment.EDGE_EVER_SESSION_TTL_DAYS ?? "400",
   EDGE_EVER_AUTH_LOGIN_WINDOW_SECONDS: runtimeEnvironment.EDGE_EVER_AUTH_LOGIN_WINDOW_SECONDS,
   EDGE_EVER_AUTH_LOGIN_USERNAME_MAX_ATTEMPTS: runtimeEnvironment.EDGE_EVER_AUTH_LOGIN_USERNAME_MAX_ATTEMPTS,
   EDGE_EVER_AUTH_LOGIN_USERNAME_COOLDOWN_SECONDS: runtimeEnvironment.EDGE_EVER_AUTH_LOGIN_USERNAME_COOLDOWN_SECONDS,
   EDGE_EVER_AUTH_LOGIN_IP_MAX_ATTEMPTS: runtimeEnvironment.EDGE_EVER_AUTH_LOGIN_IP_MAX_ATTEMPTS,
   EDGE_EVER_AUTH_LOGIN_IP_COOLDOWN_SECONDS: runtimeEnvironment.EDGE_EVER_AUTH_LOGIN_IP_COOLDOWN_SECONDS,
+  // Legacy decryption fallback for credentials saved by older releases.
   EDGE_EVER_STORAGE_ENCRYPTION_KEY: runtimeEnvironment.EDGE_EVER_STORAGE_ENCRYPTION_KEY,
   EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY: runtimeEnvironment.EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY,
+  EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY_PREVIOUS: runtimeEnvironment.EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY_PREVIOUS,
   EDGE_EVER_DEMO_MODE: runtimeEnvironment.EDGE_EVER_DEMO_MODE,
   EDGE_EVER_ALLOW_UNAUTHENTICATED: runtimeEnvironment.EDGE_EVER_ALLOW_UNAUTHENTICATED,
+  EDGE_EVER_COMMUNITY_REGISTRY_URL: runtimeEnvironment.EDGE_EVER_COMMUNITY_REGISTRY_URL,
 };
 
 const executionContext = {
   waitUntil: (promise) => Promise.resolve(promise).catch((error) => console.error("[self-hosted] background task failed", error)),
   passThroughOnException: () => undefined,
 };
-
-const contentTypes = {
-  ".css": "text/css; charset=utf-8",
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".png": "image/png",
-  ".svg": "image/svg+xml",
-  ".webp": "image/webp",
-  ".woff2": "font/woff2",
-};
-
-const serveStatic = async (request) => {
-  const url = new URL(request.url);
-  const requestedPath = normalize(url.pathname === "/" ? "/index.html" : url.pathname);
-  const candidate = resolve(webDirectory, `.${requestedPath}`);
-  const relativeCandidate = relative(webDirectory, candidate);
-
-  if (relativeCandidate.startsWith("..") || relativeCandidate.includes(".." + "/")) {
-    return new Response("Not Found", { status: 404 });
-  }
-
-  const file = Bun.file(candidate);
-  if (await file.exists()) {
-    return new Response(file, {
-      headers: { "Content-Type": contentTypes[extname(candidate)] ?? "application/octet-stream" },
-    });
-  }
-
-  const index = Bun.file(join(webDirectory, "index.html"));
-  return (await index.exists())
-    ? new Response(index, { headers: { "Content-Type": "text/html; charset=utf-8" } })
-    : new Response("Web build not found. Run bun run build:web first.", { status: 503 });
-};
+const posterRenderEvents = createSelfHostedPosterRenderEvents(storage.db);
 
 const server = Bun.serve({
   hostname: config.hostname,
@@ -136,12 +126,30 @@ const server = Bun.serve({
   // Model providers may take longer than Bun's 10-second default to emit the
   // first streaming token. Keep the connection alive within Bun's supported range.
   idleTimeout: config.idleTimeout,
-  async fetch(request) {
+  websocket: posterRenderEvents.websocket,
+  async fetch(request, server) {
     const pathname = new URL(request.url).pathname;
-    if (pathname.startsWith("/api/") || pathname === "/mcp" || pathname.startsWith("/mcp/")) {
-      return fetchEdgeEverApp(request, env, executionContext);
+    const loadAppShell = () => serveSelfHostedStatic(new Request(new URL("/index.html", request.url)), webDirectory);
+    if (isNotebookSitePagePath(pathname)) {
+      return renderNotebookSitePage(request, storage.db, loadAppShell);
     }
-    return serveStatic(request);
+    if (isPublicMemoSharePagePath(pathname)) {
+      const page = await renderPublicMemoSharePage(request, storage.db, loadAppShell);
+      if (page) return page;
+    }
+    if (isEdgeEverAppPath(pathname)) {
+      let upgraded = false;
+      const response = await fetchEdgeEverApp(request, {
+        ...env,
+        enqueuePosterRender: (input) => posterRenderEvents.enqueue(server, input),
+        connectPosterRenderEvents: (upgradeRequest, workspace) => {
+          upgraded = posterRenderEvents.upgrade(server, upgradeRequest, workspace);
+          return new Response(null, { status: upgraded ? 204 : 400 });
+        },
+      }, executionContext);
+      return upgraded ? undefined : response;
+    }
+    return serveSelfHostedStatic(request, webDirectory);
   },
 });
 
@@ -156,14 +164,24 @@ const shutdown = async (signal) => {
   shuttingDown = true;
   console.log(`[self-hosted] received ${signal}; shutting down`);
 
+  let forceStopTimer;
   try {
-    await server.stop();
+    const stopped = server.stop();
+    posterRenderEvents.close();
+    // Bun can leave a graceful stop pending after upgraded sockets close.
+    // Leave time for in-flight HTTP before forcing shutdown and checkpointing.
+    const forcedStop = new Promise((resolve, reject) => {
+      forceStopTimer = setTimeout(() => server.stop(true).then(resolve, reject), 5_000);
+    });
+    await Promise.race([stopped, forcedStop]);
     sqlite.exec("PRAGMA wal_checkpoint(TRUNCATE)");
     sqlite.close();
     console.log("[self-hosted] shutdown complete");
   } catch (error) {
     console.error("[self-hosted] shutdown failed", error);
     process.exitCode = 1;
+  } finally {
+    clearTimeout(forceStopTimer);
   }
 };
 

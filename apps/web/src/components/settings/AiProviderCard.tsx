@@ -1,9 +1,15 @@
-import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
-import { useMutation } from "@tanstack/react-query";
-import type { AiDiscoveredModel, AiModelConfig, AiProvider, AiProviderConfig } from "@edgeever/shared";
-import { CheckCircle2, Loader2, MoreHorizontal, Pencil, Plus, Search, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { AiDiscoveredModel, AiModelConfig, AiProvider, AiProviderConfig, AuthSession } from "@edgeever/shared";
+import { CheckCircle2, Loader2, MoreHorizontal, Pencil, Plus, RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { aiErrorMessage, isLegacyProviderDisplayName, providerDefaults } from "@/components/settings/ai-provider-options";
+import { aiErrorMessage, isLegacyProviderDisplayName, providerDefaults, trimAiText } from "@/components/settings/ai-provider-options";
+import { ComboboxInput } from "@/components/ComboboxInput";
+import {
+  AiModelOutputBudgetDialog,
+  hasCustomAiModelOutputBudgets,
+  supportsAiModelOutputBudgets,
+} from "@/components/settings/AiModelOutputBudgetDialog";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -23,9 +29,20 @@ import {
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { api } from "@/lib/api";
+import { api, getConfiguredDesktopApiBaseUrl } from "@/lib/api";
+import {
+  AI_MODEL_DISCOVERY_FRESH_MS,
+  modelDiscoveryStorageKey,
+  nextModelDiscoveryRefresh,
+  readModelDiscoveryCache,
+  removeModelDiscoveryCache,
+  writeModelDiscoveryCache,
+} from "@/lib/ai-model-discovery-cache";
 
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+
+// A stable empty list, so memos keyed on the discovered models do not rerun every render.
+const EMPTY_DISCOVERED_MODELS: AiDiscoveredModel[] = [];
 
 export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultModelId, readOnly, onChanged }: {
   provider: AiProviderConfig;
@@ -35,24 +52,72 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
   onChanged: () => Promise<unknown>;
 }) => {
   const { t } = useTranslation();
-  const datalistId = `ai-models-${useId().replaceAll(":", "")}`;
+  const queryClient = useQueryClient();
+  const addModelDialogRef = useRef<HTMLDivElement>(null);
+  const addModelTriggerRef = useRef<HTMLButtonElement>(null);
   const effectiveDisplayName = isLegacyProviderDisplayName(saved.displayName, saved.provider)
     ? defaultDisplayName
-    : saved.displayName;
+    : (saved.displayName || defaultDisplayName);
   const [provider, setProvider] = useState<AiProvider>(saved.provider);
   const [displayName, setDisplayName] = useState(effectiveDisplayName);
-  const [baseUrl, setBaseUrl] = useState(saved.baseUrl);
+  const [baseUrl, setBaseUrl] = useState(saved.baseUrl ?? "");
   const [apiKey, setApiKey] = useState("");
   const [modelId, setModelId] = useState("");
-  const [discoveredModels, setDiscoveredModels] = useState<AiDiscoveredModel[]>([]);
+  const [discoveryRevision, setDiscoveryRevision] = useState(0);
   const [showConnection, setShowConnection] = useState(false);
   const [showAddModel, setShowAddModel] = useState(false);
+  const [manualDiscovery, setManualDiscovery] = useState(false);
+  const [manualDiscoveryFailed, setManualDiscoveryFailed] = useState(false);
+  const [budgetModelId, setBudgetModelId] = useState<string | null>(null);
+  const budgetModel = budgetModelId ? saved.models.find((model) => model.id === budgetModelId) ?? null : null;
 
   useEffect(() => {
     setProvider(saved.provider);
     setDisplayName(effectiveDisplayName);
-    setBaseUrl(saved.baseUrl);
+    setBaseUrl(saved.baseUrl ?? "");
   }, [effectiveDisplayName, saved.baseUrl, saved.provider]);
+
+  const userId = queryClient.getQueryData<AuthSession>(["auth", "session"])?.user?.id ?? null;
+  const instanceUrl = getConfiguredDesktopApiBaseUrl() || window.location.origin;
+  const storageKey = modelDiscoveryStorageKey(instanceUrl, userId, saved.id);
+  const discoveryKey = ["ai-provider-models", saved.id, instanceUrl, userId, saved.provider, saved.baseUrl, discoveryRevision];
+  const discoveryEnabled = !readOnly && saved.hasApiKey && !saved.credentialsUnavailable;
+  const cachedDiscovery = useMemo(() => discoveryEnabled ? readModelDiscoveryCache(storageKey, saved) : undefined,
+    [storageKey, saved.provider, saved.baseUrl, discoveryRevision, discoveryEnabled]);
+  const discoveryQuery = useQuery({
+    queryKey: discoveryKey,
+    queryFn: async ({ signal }) => {
+      const result = await api.discoverAiProviderModels(saved.id);
+      // A cancelled request must not restore a cache cleared after a connection change.
+      if (!signal.aborted) writeModelDiscoveryCache(storageKey, saved, result.models);
+      return result;
+    },
+    initialData: cachedDiscovery ? { models: cachedDiscovery.models } : undefined,
+    initialDataUpdatedAt: cachedDiscovery?.updatedAt,
+    enabled: discoveryEnabled,
+    staleTime: AI_MODEL_DISCOVERY_FRESH_MS,
+    gcTime: AI_MODEL_DISCOVERY_FRESH_MS,
+    retry: false,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+    refetchInterval: (query) => nextModelDiscoveryRefresh(query.state.dataUpdatedAt, query.state.errorUpdatedAt),
+  });
+  const discoveredModels = discoveryQuery.data?.models ?? EMPTY_DISCOVERED_MODELS;
+  const discoveredModelOptions = useMemo(() => discoveredModels.map((model) => ({ value: model.modelId, label: model.displayName })), [discoveredModels]);
+  const discoveryLoading = discoveryQuery.isFetching && (!discoveryQuery.data || manualDiscovery);
+  const discoveryError = (discoveryQuery.error && !discoveryQuery.data) || manualDiscoveryFailed;
+  useEffect(() => {
+    if (manualDiscovery && !discoveryQuery.isFetching) {
+      setManualDiscoveryFailed(Boolean(discoveryQuery.error));
+      setManualDiscovery(false);
+    }
+    if (!discoveryQuery.error) setManualDiscoveryFailed(false);
+  }, [manualDiscovery, discoveryQuery.isFetching, discoveryQuery.error]);
+  const refreshModels = () => {
+    setManualDiscoveryFailed(false);
+    setManualDiscovery(true);
+    void discoveryQuery.refetch({ cancelRefetch: false });
+  };
 
   const saveMutation = useMutation({
     mutationFn: () => api.updateAiProvider(saved.id, {
@@ -63,6 +128,10 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
       ...(apiKey ? { apiKey } : {}),
     }),
     onSuccess: async () => {
+      await queryClient.cancelQueries({ queryKey: ["ai-provider-models", saved.id] });
+      queryClient.removeQueries({ queryKey: ["ai-provider-models", saved.id] });
+      removeModelDiscoveryCache(storageKey);
+      setDiscoveryRevision((revision) => revision + 1);
       setApiKey("");
       setShowConnection(false);
       await onChanged();
@@ -77,7 +146,15 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
     }),
     onSuccess: onChanged,
   });
-  const deleteMutation = useMutation({ mutationFn: () => api.deleteAiProvider(saved.id), onSuccess: onChanged });
+  const deleteMutation = useMutation({
+    mutationFn: () => api.deleteAiProvider(saved.id),
+    onSuccess: async () => {
+      await queryClient.cancelQueries({ queryKey: ["ai-provider-models", saved.id] });
+      queryClient.removeQueries({ queryKey: ["ai-provider-models", saved.id] });
+      removeModelDiscoveryCache(storageKey);
+      await onChanged();
+    },
+  });
   const testMutation = useMutation({
     mutationFn: () => api.testAiProvider(saved.id, {
       modelId: saved.models[0]?.modelId ?? "",
@@ -86,14 +163,11 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
       ...(apiKey ? { apiKey } : {}),
     }),
   });
-  const discoverMutation = useMutation({
-    mutationFn: () => api.discoverAiProviderModels(saved.id),
-    onSuccess: ({ models }) => setDiscoveredModels(models),
-  });
   const addModelMutation = useMutation({
     mutationFn: () => {
-      const discovered = discoveredModels.find((item) => item.modelId === modelId.trim());
-      return api.addAiModel(saved.id, { modelId: modelId.trim(), ...(discovered ? { displayName: discovered.displayName } : {}) });
+      const nextModelId = trimAiText(modelId);
+      const discovered = discoveredModels.find((item) => item.modelId === nextModelId);
+      return api.addAiModel(saved.id, { modelId: nextModelId, ...(discovered ? { displayName: discovered.displayName } : {}) });
     },
     onSuccess: async () => {
       setModelId("");
@@ -107,16 +181,14 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
   });
 
   const connectionBusy = saveMutation.isPending || testMutation.isPending;
-  const modelBusy = discoverMutation.isPending || addModelMutation.isPending || deleteModelMutation.isPending;
+  const modelBusy = addModelMutation.isPending || deleteModelMutation.isPending;
   const cardBusy = toggleMutation.isPending || deleteMutation.isPending || modelBusy;
   const connectionDirty = provider !== saved.provider
-    || displayName.trim() !== effectiveDisplayName
-    || baseUrl.trim() !== saved.baseUrl
+    || trimAiText(displayName) !== trimAiText(effectiveDisplayName)
+    || trimAiText(baseUrl) !== trimAiText(saved.baseUrl)
     || Boolean(apiKey);
   const connectionError = saveMutation.error ?? testMutation.error;
-  const cardError = toggleMutation.error ?? deleteMutation.error ?? discoverMutation.error ?? addModelMutation.error ?? deleteModelMutation.error;
-  const providerLabel = t(`aiModel.providers.${saved.provider}`);
-
+  const cardError = toggleMutation.error ?? deleteMutation.error ?? addModelMutation.error ?? deleteModelMutation.error;
   const handleProviderChange = (next: AiProvider) => {
     const previous = providerDefaults[provider];
     const defaults = providerDefaults[next];
@@ -126,7 +198,7 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
   const resetConnectionForm = () => {
     setProvider(saved.provider);
     setDisplayName(effectiveDisplayName);
-    setBaseUrl(saved.baseUrl);
+    setBaseUrl(saved.baseUrl ?? "");
     setApiKey("");
     saveMutation.reset();
     testMutation.reset();
@@ -143,7 +215,8 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
     setShowAddModel(open);
     if (!open) {
       setModelId("");
-      discoverMutation.reset();
+      setManualDiscovery(false);
+      setManualDiscoveryFailed(false);
       addModelMutation.reset();
     }
   };
@@ -163,16 +236,18 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
       <div className="flex flex-col gap-2.5 p-3.5 sm:p-4">
         <div className="flex items-center justify-between gap-3">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <span className="truncate text-sm font-semibold text-slate-900">{effectiveDisplayName}</span>
-            <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
-              {providerLabel}
-            </span>
-            <span className="max-w-full truncate font-mono text-[11px] text-slate-400">
+            <span className="truncate text-xs font-normal text-slate-900">{effectiveDisplayName}</span>
+            {saved.credentialsUnavailable ? (
+              <span className="rounded-md bg-amber-50 px-2 py-0.5 text-xs font-normal text-amber-800">
+                {t("aiModel.savedCredentialsUnavailableBadge")}
+              </span>
+            ) : null}
+            <span className="max-w-full truncate font-mono text-xs text-slate-400">
               {formatBaseUrl(saved.baseUrl)}
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
-            <span className="hidden text-[11px] text-slate-400 sm:inline">
+            <span className="hidden text-xs text-slate-400 sm:inline">
               {saved.isEnabled ? t("aiModel.serviceEnabledStatus") : t("aiModel.serviceDisabledStatus")}
             </span>
             <Switch
@@ -182,23 +257,6 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
               onCheckedChange={(checked) => toggleMutation.mutate(checked)}
             />
             <TooltipProvider>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="h-8 w-8 text-slate-500 hover:text-slate-900"
-                    disabled={readOnly}
-                    onClick={() => setShowAddModel(true)}
-                    aria-label={t("aiModel.addModel")}
-                  >
-                    <Plus className="h-4 w-4" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="bottom">{t("aiModel.addModel")}</TooltipContent>
-              </Tooltip>
-
               <DropdownMenu>
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -239,14 +297,32 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
                   key={model.id}
                   className="inline-flex h-6.5 max-w-full min-w-0 items-center gap-1.5 rounded-md border border-slate-200/80 bg-slate-50/80 pl-2 pr-1 text-xs text-slate-700"
                 >
-                  <span className="min-w-0 truncate font-medium">{model.displayName}</span>
-                  {model.modelId !== model.displayName ? (
-                    <span className="min-w-0 truncate font-mono text-[11px] text-slate-400">({model.modelId})</span>
-                  ) : null}
+                  <span className="min-w-0 truncate font-normal">{model.displayName}</span>
                   {model.id === defaultModelId ? (
-                    <span className="shrink-0 rounded border border-emerald-200/60 bg-emerald-50 px-1 py-0.5 text-[10px] font-medium text-emerald-700">
+                    <span className="shrink-0 rounded border border-slate-200 bg-slate-100 px-1 py-0.5 text-xs font-normal text-slate-700">
                       {t("aiModel.defaultBadge")}
                     </span>
+                  ) : null}
+                  {supportsAiModelOutputBudgets(model) ? (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className={hasCustomAiModelOutputBudgets(model)
+                            ? "h-4 w-4 shrink-0 text-slate-700 hover:bg-card hover:text-slate-900"
+                            : "h-4 w-4 shrink-0 text-slate-400 hover:bg-card hover:text-slate-900"}
+                          onClick={() => setBudgetModelId(model.id)}
+                          aria-label={`${t(hasCustomAiModelOutputBudgets(model) ? "aiModel.outputBudgetCustomized" : "aiModel.outputBudget")}: ${model.displayName}`}
+                        >
+                          <SlidersHorizontal className="h-3 w-3" />
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">
+                        {t(hasCustomAiModelOutputBudgets(model) ? "aiModel.outputBudgetCustomized" : "aiModel.outputBudget")}
+                      </TooltipContent>
+                    </Tooltip>
                   ) : null}
                   <Tooltip>
                     <TooltipTrigger asChild>
@@ -254,7 +330,7 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
                         type="button"
                         variant="ghost"
                         size="icon"
-                        className="h-4 w-4 shrink-0 text-slate-400 hover:bg-white hover:text-rose-600"
+                        className="h-4 w-4 shrink-0 text-slate-400 hover:bg-card hover:text-rose-600"
                         disabled={readOnly || deleteModelMutation.isPending}
                         onClick={() => deleteModel(model)}
                         aria-label={`${t("aiModel.removeModel")}: ${model.displayName}`}
@@ -269,13 +345,30 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
             ) : (
               <span className="text-xs text-slate-400">{t("aiModel.noModels")}</span>
             )}
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="h-6.5 w-6.5 shrink-0 text-slate-500 hover:text-slate-900"
+                  disabled={readOnly}
+                  ref={addModelTriggerRef}
+                  onClick={() => setShowAddModel(true)}
+                  aria-label={t("aiModel.addModel")}
+                >
+                  <Plus className="h-4 w-4" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">{t("aiModel.addModel")}</TooltipContent>
+            </Tooltip>
           </TooltipProvider>
         </div>
       </div>
 
       {cardError ? (
         <p className="border-t px-4 py-3 text-xs font-medium text-rose-600" role="alert">
-          {aiErrorMessage(cardError, t("aiModel.failed"), t("aiModel.encryptionKeyMissing"))}
+          {aiErrorMessage(cardError, t("aiModel.failed"), t("aiModel.encryptionKeyMissing"), t("aiModel.savedCredentialsUnavailable"))}
         </p>
       ) : null}
 
@@ -325,7 +418,7 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
             ) : null}
             {connectionError ? (
               <p className="text-xs font-medium text-rose-600" role="alert">
-                {aiErrorMessage(connectionError, t("aiModel.failed"), t("aiModel.encryptionKeyMissing"))}
+                {aiErrorMessage(connectionError, t("aiModel.failed"), t("aiModel.encryptionKeyMissing"), t("aiModel.savedCredentialsUnavailable"))}
               </p>
             ) : null}
             <DialogFooter className="gap-2 sm:space-x-0">
@@ -333,12 +426,12 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
               <Button
                 type="button"
                 variant="outline"
-                disabled={connectionBusy || !baseUrl.trim() || (!saved.hasApiKey && !apiKey) || saved.models.length === 0}
+                disabled={connectionBusy || !trimAiText(baseUrl) || (!saved.hasApiKey && !apiKey) || saved.models.length === 0}
                 onClick={() => testMutation.mutate()}
               >
                 {testMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : null}{t("aiModel.test")}
               </Button>
-              <Button type="submit" variant="solid" disabled={readOnly || connectionBusy || !connectionDirty || !displayName.trim() || !baseUrl.trim()}>
+              <Button type="submit" variant="solid" disabled={readOnly || connectionBusy || !connectionDirty || !trimAiText(displayName) || !trimAiText(baseUrl)}>
                 {saveMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : null}{t("common.save")}
               </Button>
             </DialogFooter>
@@ -346,42 +439,69 @@ export const AiProviderCard = ({ provider: saved, defaultDisplayName, defaultMod
         </DialogContent>
       </Dialog>
 
+      {budgetModel ? (
+        <AiModelOutputBudgetDialog
+          key={budgetModel.id}
+          providerConfigId={saved.id}
+          model={budgetModel}
+          readOnly={readOnly}
+          open
+          onOpenChange={(open) => { if (!open) setBudgetModelId(null); }}
+          onChanged={onChanged}
+        />
+      ) : null}
+
       <Dialog open={showAddModel} onOpenChange={handleAddModelChange}>
-        <DialogContent>
+        <DialogContent
+          ref={addModelDialogRef}
+          onEscapeKeyDown={(event) => {
+            if (event.target instanceof Element && event.target.closest('[cmdk-root][data-state="open"]')) {
+              event.preventDefault();
+            }
+          }}
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            addModelDialogRef.current?.focus();
+          }}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            addModelTriggerRef.current?.focus();
+          }}
+        >
           <form className="grid gap-5" onSubmit={(event: FormEvent) => { event.preventDefault(); addModelMutation.mutate(); }}>
             <DialogHeader>
               <DialogTitle>{t("aiModel.addModel")}</DialogTitle>
               <DialogDescription>{t("aiModel.addModelDescription")}</DialogDescription>
             </DialogHeader>
-            <Field label={t("aiModel.modelId")} hint={discoverMutation.isSuccess ? t("aiModel.discoveryComplete", { count: discoveredModels.length }) : undefined}>
-              <Input
-                list={datalistId}
+            <Field as="div" label={t("aiModel.modelId")} hint={discoveryLoading
+              ? t("aiModel.discoveryLoading")
+              : discoveryQuery.data ? t("aiModel.discoveryComplete", { count: discoveredModels.length }) : undefined}>
+              <ComboboxInput
                 value={modelId}
-                onChange={(event) => setModelId(event.target.value)}
+                onValueChange={setModelId}
+                options={discoveredModelOptions}
                 placeholder={t("aiModel.modelIdPlaceholder")}
-                autoFocus
               />
-              <datalist id={datalistId}>
-                {discoveredModels.map((model) => <option key={model.modelId} value={model.modelId}>{model.displayName}</option>)}
-              </datalist>
             </Field>
-            {discoverMutation.error || addModelMutation.error ? (
+            {discoveryError || addModelMutation.error ? (
               <p className="text-xs font-medium text-rose-600" role="alert">
-                {aiErrorMessage(discoverMutation.error ?? addModelMutation.error, t("aiModel.failed"), t("aiModel.encryptionKeyMissing"))}
+                {addModelMutation.error
+                  ? aiErrorMessage(addModelMutation.error, t("aiModel.failed"), t("aiModel.encryptionKeyMissing"), t("aiModel.savedCredentialsUnavailable"))
+                  : t("aiModel.discoveryFailed")}
               </p>
             ) : null}
             <DialogFooter className="gap-2 sm:space-x-0 sm:justify-between">
               <Button
                 type="button"
                 variant="outline"
-                disabled={modelBusy || !saved.hasApiKey}
-                onClick={() => discoverMutation.mutate()}
+                disabled={modelBusy || !discoveryEnabled || discoveryQuery.isFetching}
+                onClick={refreshModels}
               >
-                {discoverMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}{t("aiModel.discoverModels")}
+                {discoveryLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}{t("aiModel.refreshModels")}
               </Button>
               <div className="flex flex-col-reverse gap-2 sm:flex-row">
                 <Button type="button" variant="outline" onClick={() => handleAddModelChange(false)}>{t("common.cancel")}</Button>
-                <Button type="submit" variant="solid" disabled={readOnly || modelBusy || !modelId.trim()}>
+                <Button type="submit" variant="solid" disabled={readOnly || modelBusy || !trimAiText(modelId)}>
                   {addModelMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}{t("aiModel.addModel")}
                 </Button>
               </div>
@@ -401,8 +521,8 @@ const formatBaseUrl = (baseUrl: string) => {
   }
 };
 
-const Field = ({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) => (
-  <label className="grid gap-1.5 text-sm font-medium text-slate-700">
+const Field = ({ as: Comp = "label", label, hint, children }: { as?: "label" | "div"; label: string; hint?: string; children: ReactNode }) => (
+  <Comp className="grid gap-1.5 text-xs font-normal leading-5 text-slate-700">
     {label}{children}{hint ? <span className="text-xs font-normal leading-4 text-slate-500">{hint}</span> : null}
-  </label>
+  </Comp>
 );

@@ -1,3 +1,10 @@
+import type { FontLoadStatus } from "@/lib/font-load-state";
+import { useFontPreviewStatus } from "@/lib/use-font-preview-status";
+import { FontLoadFeedback } from "@/components/FontLoadFeedback";
+import { FONT_CATALOG, FONT_IDS } from "@edgeever/shared/font-catalog";
+import { updateNoteImagePreference } from "@edgeever/shared/note-image-preferences";
+import { prepareNoteImageAssets } from "@edgeever/shared/note-image-fonts";
+import { noteImageAssetUrls } from "@edgeever/shared/note-image-assets";
 import { Check, Copy, Download, LoaderCircle, Palette, Share2, Type } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -16,39 +23,30 @@ import { copyImageBlobToClipboard } from "@/lib/clipboard";
 import {
   createNoteImage,
   downloadPreparedNoteImage,
+  NOTE_IMAGE_CARD_WIDTH_PIXELS,
   type DownloadNoteImageOptions,
   type NoteImageCardWidth,
   type NoteImageFontSize,
   type NoteImageFontStyle,
-  type NoteImageFormat,
   type NoteImageTheme,
   type PreparedNoteImage,
 } from "@/lib/note-image-export";
+import { NOTE_IMAGE_BUNDLED_FONTS, NOTE_IMAGE_TEMPLATE_TYPOGRAPHY, resolveTheme, NOTE_IMAGE_THEME_OPTIONS, buildNoteImageCardMarkup, escapeCardHtml, generateCardCss } from "@edgeever/shared/note-image-card";
 import { getHtmlImageEmbedNoticeKind } from "@/lib/note-html-export";
+import { readNoteImagePreferences, writeNoteImagePreferences, type NoteImagePreferences } from "@/lib/note-image-preference";
 import { cn } from "@/lib/utils";
+import { NoteImageFontLabel } from "./NoteImageFontLabel";
 
 export type ShareNoteImageSource = Omit<DownloadNoteImageOptions, "background" | "format">;
 
-const THEME_OPTIONS: Array<{
-  id: NoteImageTheme;
-  previewBg: string;
-  dotColor: string;
-  isDark?: boolean;
-}> = [
-  { id: "slate", previewBg: "linear-gradient(135deg, #f8fafc, #e2e8f0)", dotColor: "#16a06e" },
-  { id: "aurora", previewBg: "linear-gradient(135deg, #a7f3d0, #67e8f9, #c4b5fd)", dotColor: "#0d9488" },
-  { id: "sunset", previewBg: "linear-gradient(135deg, #fde68a, #fbcfe8, #fed7aa)", dotColor: "#ea580c" },
-  { id: "midnight", previewBg: "linear-gradient(135deg, #090d16, #1e1b4b)", dotColor: "#34d399", isDark: true },
-  { id: "mint", previewBg: "linear-gradient(135deg, #ecfdf5, #a7f3d0)", dotColor: "#059669" },
-  { id: "lavender", previewBg: "linear-gradient(135deg, #f5f3ff, #ddd6fe, #c4b5fd)", dotColor: "#7c3aed" },
-  { id: "notepad", previewBg: "linear-gradient(135deg, #fbf7ee, #f4ede0)", dotColor: "#c2410c" },
-  { id: "xuan", previewBg: "linear-gradient(135deg, #f7f6f2, #ebe8e1)", dotColor: "#b91c1c" },
-];
-
 const FONT_OPTIONS: Array<{ id: NoteImageFontStyle; labelKey: string }> = [
-  { id: "sans", labelKey: "editor.imageShare.fontStyles.sans" },
+  { id: "auto", labelKey: "editor.imageShare.fontStyles.auto" },
+  { id: "kai", labelKey: "editor.imageShare.fontStyles.kai" },
   { id: "serif", labelKey: "editor.imageShare.fontStyles.serif" },
+  { id: "sans", labelKey: "editor.imageShare.fontStyles.sans" },
   { id: "mono", labelKey: "editor.imageShare.fontStyles.mono" },
+  ...FONT_IDS.map(id => ({ id, labelKey: FONT_CATALOG[id].labelKey })),
+
 ];
 
 const SIZE_OPTIONS: Array<{ id: NoteImageFontSize; labelKey: string }> = [
@@ -63,6 +61,71 @@ const WIDTH_OPTIONS: Array<{ id: NoteImageCardWidth; labelKey: string }> = [
   { id: "wide", labelKey: "editor.imageShare.cardWidths.wide" },
 ];
 
+/** Use the export renderer itself so thumbnails show each theme's actual layout. */
+const NoteImageThemePreview = ({
+  theme, fontStyle, title, body, quote, retryKey,
+}: {
+  theme: NoteImageTheme;
+  fontStyle: NoteImageFontStyle;
+  title: string;
+  body: string;
+  quote: string;
+  retryKey: number;
+}) => {
+  const containerRef = useRef<HTMLSpanElement>(null);
+  const [scale, setScale] = useState(0.24);
+  const [assetCss, setAssetCss] = useState("");
+  useEffect(() => {
+    let active = true;
+    setAssetCss("");
+    void prepareNoteImageAssets({ theme, fontStyle, text: `${title} ${body} ${quote}`, urls: noteImageAssetUrls })
+      .then(assets => {
+        if (active) setAssetCss(assets.css);
+        void assets.fontsReady?.then(async () => {
+          if (!active) return;
+          const restored = await prepareNoteImageAssets({ theme, fontStyle, text: `${title} ${body} ${quote}`, urls: noteImageAssetUrls });
+          if (active) setAssetCss(restored.css);
+        }, () => {}).catch(() => {});
+      })
+      .catch(() => { /* The full preview reports asset loading errors and offers retry. */ });
+    return () => { active = false; };
+  }, [theme, fontStyle, title, body, quote, retryKey]);
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry) setScale(entry.contentRect.width / NOTE_IMAGE_CARD_WIDTH_PIXELS.compact);
+    });
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, []);
+  const document = useMemo(() => `<!doctype html><html><head><meta charset="utf-8"><style>
+    html, body { margin: 0; padding: 0; overflow: hidden; }
+    ${assetCss}
+    ${generateCardCss({ theme, fontStyle, fontSize: "lg", cardWidth: "compact" })}
+    .edgeever-image-wrapper { min-height: 600px; }
+    </style></head><body>${buildNoteImageCardMarkup({
+      theme,
+      title,
+      bodyHtml: `<p>${escapeCardHtml(body)}</p><blockquote><p>${escapeCardHtml(quote)}</p></blockquote>`,
+      showTitle: true,
+      showUpdatedAt: false,
+      showBranding: false,
+    })}</body></html>`, [theme, fontStyle, title, body, quote, assetCss]);
+  return (
+    <span ref={containerRef} aria-hidden="true" className="pointer-events-none relative block h-28 overflow-hidden rounded-md bg-slate-100">
+      <iframe
+        aria-hidden="true"
+        tabIndex={-1}
+        sandbox=""
+        srcDoc={document}
+        className="absolute left-0 top-0 origin-top-left border-0"
+        style={{ width: NOTE_IMAGE_CARD_WIDTH_PIXELS.compact, height: 600, transform: `scale(${scale})` }}
+      />
+    </span>
+  );
+};
+
 export const ShareNoteImageDialog = ({
   open,
   onOpenChange,
@@ -73,42 +136,49 @@ export const ShareNoteImageDialog = ({
   source: ShareNoteImageSource;
 }) => {
   const { t } = useTranslation();
-  const [format, setFormat] = useState<NoteImageFormat>("png");
-  const [theme, setTheme] = useState<NoteImageTheme>("slate");
-  const [fontStyle, setFontStyle] = useState<NoteImageFontStyle>("serif");
-  const [fontSize, setFontSize] = useState<NoteImageFontSize>("lg");
-  const [cardWidth, setCardWidth] = useState<NoteImageCardWidth>("standard");
-  const [showTitle, setShowTitle] = useState(true);
-  const [showNotebook, setShowNotebook] = useState(false);
-  const [showTags, setShowTags] = useState(false);
-  const [showUpdatedAt, setShowUpdatedAt] = useState(true);
-  const [showBranding, setShowBranding] = useState(true);
-  const [prepared, setPrepared] = useState<PreparedNoteImage | null>(null);
-  const [previewUrl, setPreviewUrl] = useState("");
-  const [error, setError] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const generationRef = useRef(0);
+  const [preferences, setPreferences] = useState(readNoteImagePreferences);
+  const [fontMenuOpen, setFontMenuOpen] = useState(false);
+  const {
+    format, theme, fontStyle, fontSize, cardWidth, showTitle, showNotebook, showTags,
+    showUpdatedAt, showReadingTime, showAuthor, author, showBranding,
+  } = preferences;
+  const setPreference = <K extends keyof NoteImagePreferences>(key: K, value: NoteImagePreferences[K]) => {
+    setPreferences(current => updateNoteImagePreference(current, key, value));
+  };
 
   useEffect(() => {
-    if (!open) return;
-    setFormat("png");
-    setTheme("slate");
-    setFontStyle("serif");
-    setFontSize("lg");
-    setCardWidth("standard");
-    setShowTitle(true);
-    setShowNotebook(false);
-    setShowTags(false);
-    setShowUpdatedAt(true);
-    setShowBranding(true);
-    setCopied(false);
-  }, [open, source.title]);
+    writeNoteImagePreferences(preferences);
+  }, [preferences]);
+
+  const [prepared, setPrepared] = useState<PreparedNoteImage | null>(null);
+  const [previewUrl, setPreviewUrl] = useState("");
+  const [error, setError] = useState<false | true | "font">(false);
+  const [retry, setRetry] = useState(0);
+  const [copyState, setCopyState] = useState<"idle" | "copying" | "copied" | "failed">("idle");
+  const [contentFontStatus, setContentFontStatus] = useState<FontLoadStatus>("loading");
+  const themeFontLabel = NOTE_IMAGE_TEMPLATE_TYPOGRAPHY[resolveTheme(undefined, theme)].body
+    .map(font => t(NOTE_IMAGE_BUNDLED_FONTS[font].labelKey))
+    .join(" / ");
+  const selectedFontLabel = fontStyle === "auto"
+    ? themeFontLabel
+    : t(FONT_OPTIONS.find(item => item.id === fontStyle)!.labelKey);
+  const fontOptionLabel = (item: (typeof FONT_OPTIONS)[number]) => item.id === "auto"
+    ? `${t(item.labelKey)} (${themeFontLabel})`
+    : t(item.labelKey);
+
+  const { status: selectedFontStatus, onPreviewStatus } = useFontPreviewStatus(`${fontStyle}:${theme}:${retry}`, contentFontStatus);
+  const generationRef = useRef(0);
+  const copyAttemptRef = useRef(0);
 
   useEffect(() => {
     if (!open) return;
     const generation = ++generationRef.current;
+    copyAttemptRef.current += 1;
+    setCopyState("idle");
     setPrepared(null);
     setError(false);
+    setContentFontStatus("loading");
+    const controller = new AbortController();
     const timer = window.setTimeout(() => {
       void createNoteImage({
         ...source,
@@ -122,10 +192,15 @@ export const ShareNoteImageDialog = ({
         showTags,
         showUpdatedAt,
         branding: showBranding,
+        author: showAuthor ? author : "",
+        showAuthor,
+        showReadingTime,
         format,
         notebook: showNotebook ? source.notebook : "",
         tags: showTags ? source.tags : [],
         updatedAt: showUpdatedAt ? source.updatedAt : "",
+        signal: controller.signal,
+        onFontLoadStatus: status => { if (generation === generationRef.current) setContentFontStatus(status); },
       })
         .then((result) => {
           if (generation !== generationRef.current) return;
@@ -134,20 +209,32 @@ export const ShareNoteImageDialog = ({
             return URL.createObjectURL(result.blob);
           });
           setPrepared(result);
+          // Recovery is scoped to this render, so an older template cannot replace a newer one.
+          void result.fontsReady?.then(() => {
+            if (generation === generationRef.current) setRetry(value => value + 1);
+          }, () => { /* Keep the fallback preview and its retry action. */ });
         })
-        .catch(() => {
-          if (generation === generationRef.current) setError(true);
+        .catch((reason: unknown) => {
+          if (generation === generationRef.current) setError(reason instanceof Error && reason.message === "NOTE_IMAGE_FONT_UNAVAILABLE" ? "font" : true);
         });
     }, 180);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      if (generationRef.current === generation) generationRef.current++;
+      controller.abort();
+    };
   }, [
+    author,
     cardWidth,
     fontSize,
     fontStyle,
     format,
     open,
+    retry,
+    showAuthor,
     showBranding,
     showNotebook,
+    showReadingTime,
     showTags,
     showTitle,
     showUpdatedAt,
@@ -155,8 +242,14 @@ export const ShareNoteImageDialog = ({
     theme,
   ]);
 
+  useEffect(() => {
+    if (!open || contentFontStatus !== "error") return;
+    const retryFonts = () => setRetry(value => value + 1);
+    window.addEventListener("online", retryFonts);
+    return () => window.removeEventListener("online", retryFonts);
+  }, [open, contentFontStatus]);
+
   useEffect(() => () => {
-    generationRef.current += 1;
     if (previewUrl) URL.revokeObjectURL(previewUrl);
   }, [previewUrl]);
 
@@ -170,12 +263,20 @@ export const ShareNoteImageDialog = ({
   const noticeKind = prepared ? getHtmlImageEmbedNoticeKind(prepared.images) : "none";
 
   const handleCopyImage = async () => {
-    if (!prepared) return;
+    if (!prepared || copyState === "copying") return;
+    const attempt = ++copyAttemptRef.current;
+    setCopyState("copying");
     const success = await copyImageBlobToClipboard(prepared.blob);
-    if (success) {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
+    if (attempt !== copyAttemptRef.current) return;
+    if (!success) {
+      setCopyState("failed");
+      return;
     }
+    setCopyState("copied");
+    window.setTimeout(() => {
+      if (attempt !== copyAttemptRef.current) return;
+      setCopyState((current) => (current === "copied" ? "idle" : current));
+    }, 2000);
   };
 
   const share = async () => {
@@ -196,34 +297,44 @@ export const ShareNoteImageDialog = ({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[94vh] max-w-5xl gap-0 overflow-hidden p-0">
-        <DialogHeader className="border-b border-slate-200 px-5 py-3.5 pr-12 text-left">
-          <DialogTitle className="flex items-center gap-2 text-base font-semibold">
-            <Share2 className="h-4.5 w-4.5 text-emerald-600" />
+      <DialogContent className="flex max-h-[94dvh] max-w-5xl flex-col gap-0 overflow-hidden p-0">
+        <DialogHeader className="shrink-0 border-b border-slate-200 px-5 py-3.5 pr-12 text-left">
+          <DialogTitle className="flex items-center gap-2 text-sm leading-6 font-semibold">
+            <Share2 className="h-4.5 w-4.5 text-slate-700" />
             {t("editor.imageShare.title")}
           </DialogTitle>
           <DialogDescription className="sr-only">{t("editor.imageShare.description")}</DialogDescription>
         </DialogHeader>
 
-        <div className="grid min-h-0 flex-1 gap-0 md:grid-cols-[minmax(0,1fr)_20rem]">
-          <div className="flex min-h-72 items-center justify-center overflow-auto bg-slate-100/90 p-4 sm:p-6 md:max-h-[72vh]">
-            {previewUrl && prepared ? (
-              <img
-                alt={t("editor.imageShare.previewAlt")}
-                className="mx-auto block h-auto max-w-full rounded-xl shadow-xl transition-all duration-200"
-                style={{ maxHeight: "calc(72vh - 3rem)" }}
-                src={previewUrl}
-              />
-            ) : error ? (
-              <div className="flex min-h-64 items-center justify-center text-sm text-rose-600" role="alert">
-                {t("editor.imageExport.error")}
-              </div>
-            ) : (
-              <div className="flex min-h-64 items-center justify-center gap-2 text-sm text-slate-500" role="status">
-                <LoaderCircle className="h-5 w-5 animate-spin text-emerald-600" />
-                {t("editor.imageShare.generating")}
-              </div>
-            )}
+        <div className="grid min-h-0 flex-1 gap-0 overflow-y-auto md:overflow-hidden md:grid-cols-[minmax(0,1fr)_20rem]">
+          <div className="relative flex min-h-72 flex-1 flex-col overflow-auto bg-[#e9e9e7] md:max-h-[72vh]">
+            <div className="flex min-h-full w-full flex-col items-center justify-start p-4 sm:p-6">
+              <FontLoadFeedback template status={contentFontStatus} onRetry={() => setRetry(value => value + 1)} />
+              {previewUrl && prepared ? (
+                <div className="my-auto flex w-full items-center justify-center">
+                  <img
+                    alt={t("editor.imageShare.previewAlt")}
+                    className="block shadow-lg"
+                    style={{
+                      width: `${NOTE_IMAGE_CARD_WIDTH_PIXELS[cardWidth] || 800}px`,
+                      maxWidth: "100%",
+                      height: "auto",
+                    }}
+                    src={previewUrl}
+                  />
+                </div>
+              ) : error ? (
+                <div className="my-auto flex min-h-64 flex-col items-center justify-center gap-3 text-xs leading-5 text-rose-600" role="alert">
+                  {t(error === "font" ? "editor.imageShare.remoteFontError" : "editor.imageExport.error")}
+                  <Button variant="outline" size="sm" onClick={() => setRetry(value => value + 1)}>{t("editor.imageShare.retry")}</Button>
+                </div>
+              ) : (
+                <div className="my-auto flex min-h-64 items-center justify-center gap-2 text-xs leading-5 text-slate-500" role="status">
+                  <LoaderCircle className="h-5 w-5 animate-spin text-slate-500" />
+                  {t("editor.imageShare.generating")}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="space-y-5 overflow-y-auto border-t border-slate-200 p-5 md:max-h-[72vh] md:border-l md:border-t-0">
@@ -234,27 +345,34 @@ export const ShareNoteImageDialog = ({
                 {t("editor.imageShare.theme")}
               </legend>
               <div className="grid grid-cols-2 gap-2">
-                {THEME_OPTIONS.map((item) => {
-                  const isSelected = theme === item.id;
-                  const label = t(`editor.imageShare.themes.${item.id}`);
+                {NOTE_IMAGE_THEME_OPTIONS.map((id) => {
+                  const isSelected = theme === id;
+                  const label = t(`editor.imageShare.themes.${id}`);
                   return (
                     <button
-                      key={item.id}
+                      key={id}
                       aria-pressed={isSelected}
                       className={cn(
-                        "group relative flex items-center gap-2.5 rounded-lg border p-2 text-left text-xs font-medium transition-all outline-none focus-visible:ring-2 focus-visible:ring-emerald-500",
+                        "group relative flex flex-col items-stretch gap-2 rounded-lg border p-2 text-left text-xs font-medium transition-all outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20",
                         isSelected
-                          ? "border-emerald-500 bg-emerald-50/40 text-emerald-950 ring-1 ring-emerald-500"
-                          : "border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50/70",
+                          ? "border-slate-900 bg-slate-50 text-slate-950 ring-1 ring-slate-900"
+                          : "border-slate-200 bg-card text-slate-700 hover:border-slate-300 hover:bg-slate-50/70",
                       )}
                       type="button"
-                      onClick={() => setTheme(item.id)}
+                      onClick={() => setPreference("theme", id)}
                     >
-                      <span
-                        className="h-6 w-6 shrink-0 rounded-md border border-black/10 shadow-sm"
-                        style={{ background: item.previewBg }}
+                      <NoteImageThemePreview
+                        retryKey={retry}
+                        theme={id}
+                        fontStyle="auto"
+                        title={source.title || label}
+                        body={t("editor.imageShare.previewBody")}
+                        quote={t("editor.imageShare.previewQuote")}
                       />
-                      <span className="truncate">{label}</span>
+                      <span className="flex items-center justify-between gap-1 px-0.5">
+                        <span className="truncate">{label}</span>
+                        {isSelected ? <Check className="h-3.5 w-3.5 shrink-0" /> : null}
+                      </span>
                     </button>
                   );
                 })}
@@ -267,24 +385,21 @@ export const ShareNoteImageDialog = ({
                 <Type className="h-3.5 w-3.5" />
                 {t("editor.imageShare.fontStyle")}
               </legend>
-              <div className="grid grid-cols-3 gap-1.5">
-                {FONT_OPTIONS.map((item) => (
-                  <button
-                    key={item.id}
-                    aria-pressed={fontStyle === item.id}
-                    className={cn(
-                      "h-8 rounded-md border text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-emerald-500",
-                      fontStyle === item.id
-                        ? "border-emerald-500 bg-emerald-50 text-emerald-900 font-semibold"
-                        : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50",
-                    )}
-                    type="button"
-                    onClick={() => setFontStyle(item.id)}
-                  >
-                    {t(item.labelKey)}
-                  </button>
-                ))}
-              </div>
+              <Select value={fontStyle} onOpenChange={setFontMenuOpen} onValueChange={(value) => setPreference("fontStyle", value as NoteImageFontStyle)}>
+                <SelectTrigger aria-label={t("editor.imageShare.fontStyle")} className="h-9 w-full text-xs font-normal">
+                  <SelectValue>
+                    <NoteImageFontLabel label={selectedFontLabel} fontStyle={fontStyle} theme={theme} enabled={open} status={error === true ? undefined : selectedFontStatus} onStatusChange={onPreviewStatus} retryKey={retry} />
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent className="max-h-80">
+                  {FONT_OPTIONS.map((item) => (
+                    <SelectItem key={item.id} value={item.id} textValue={fontOptionLabel(item)}>
+                      <NoteImageFontLabel label={fontOptionLabel(item)} fontStyle={item.id} theme={theme} enabled={open && fontMenuOpen} visibleOnly />
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              {error === true ? null : <FontLoadFeedback template={contentFontStatus === "error"} status={selectedFontStatus} onRetry={() => setRetry(value => value + 1)} />}
 
               {/* Font Size */}
               <div className="space-y-1.5 pt-1">
@@ -295,13 +410,13 @@ export const ShareNoteImageDialog = ({
                       key={item.id}
                       aria-pressed={fontSize === item.id}
                       className={cn(
-                        "h-7 rounded border text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-emerald-500",
+                        "h-7 rounded border text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20",
                         fontSize === item.id
-                          ? "border-emerald-500 bg-emerald-50/80 text-emerald-900 font-semibold"
-                          : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50",
+                          ? "border-slate-900 bg-slate-100 text-slate-950 font-semibold"
+                          : "border-slate-200 bg-card text-slate-600 hover:bg-slate-50",
                       )}
                       type="button"
-                      onClick={() => setFontSize(item.id)}
+                      onClick={() => setPreference("fontSize", item.id)}
                     >
                       {t(item.labelKey)}
                     </button>
@@ -318,13 +433,13 @@ export const ShareNoteImageDialog = ({
                       key={item.id}
                       aria-pressed={cardWidth === item.id}
                       className={cn(
-                        "h-7 rounded border text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-emerald-500",
+                        "h-7 rounded border text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20",
                         cardWidth === item.id
-                          ? "border-emerald-500 bg-emerald-50/80 text-emerald-900 font-semibold"
-                          : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50",
+                          ? "border-slate-900 bg-slate-100 text-slate-950 font-semibold"
+                          : "border-slate-200 bg-card text-slate-600 hover:bg-slate-50",
                       )}
                       type="button"
-                      onClick={() => setCardWidth(item.id)}
+                      onClick={() => setPreference("cardWidth", item.id)}
                     >
                       {t(item.labelKey)}
                     </button>
@@ -340,16 +455,38 @@ export const ShareNoteImageDialog = ({
               </legend>
               <div className="space-y-2">
                 {([
-                  ["title", showTitle, setShowTitle],
-                  ["notebook", showNotebook, setShowNotebook],
-                  ["tags", showTags, setShowTags],
-                  ["updatedAt", showUpdatedAt, setShowUpdatedAt],
-                  ["branding", showBranding, setShowBranding],
-                ] as const).map(([key, checked, setChecked]) => (
-                  <label key={key} className="flex cursor-pointer items-center gap-2 text-xs text-slate-700">
-                    <Checkbox checked={checked} onCheckedChange={(value) => setChecked(value === true)} />
-                    {t(`editor.imageShare.fields.${key}`)}
-                  </label>
+                  ["title", showTitle, "showTitle"],
+                  ["notebook", showNotebook, "showNotebook"],
+                  ["tags", showTags, "showTags"],
+                  ["updatedAt", showUpdatedAt, "showUpdatedAt"],
+                  ["readingTime", showReadingTime, "showReadingTime"],
+                  ["author", showAuthor, "showAuthor"],
+                  ["branding", showBranding, "showBranding"],
+                ] as const).map(([key, checked, preferenceKey]) => (
+                  <div key={key} className="space-y-1.5">
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+                      <Checkbox checked={checked} onCheckedChange={(value) => {
+                        const enabled = value === true;
+                        setPreference(preferenceKey, enabled);
+                      }} />
+                      {t(`editor.imageShare.fields.${key}`)}
+                    </label>
+                    {key === "author" && showAuthor && (
+                      <div className="pl-6">
+                        <input
+                          type="text"
+                          value={author}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setPreference("author", val);
+                          }}
+                          placeholder={t("editor.imageShare.authorPlaceholder")}
+                          className="h-7 w-full rounded border border-slate-300 px-2 text-xs text-slate-800 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none"
+                          maxLength={32}
+                        />
+                      </div>
+                    )}
+                  </div>
                 ))}
               </div>
             </fieldset>
@@ -357,7 +494,7 @@ export const ShareNoteImageDialog = ({
             {/* Format Selection */}
             <label className="grid gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500">
               {t("editor.imageShare.format")}
-              <Select value={format} onValueChange={(value) => setFormat(value as NoteImageFormat)}>
+              <Select value={format} onValueChange={(value) => setPreference("format", value as NoteImagePreferences["format"])}>
                 <SelectTrigger className="h-8 text-xs font-normal normal-case tracking-normal text-slate-700">
                   <SelectValue />
                 </SelectTrigger>
@@ -382,23 +519,25 @@ export const ShareNoteImageDialog = ({
                 )}
               </p>
             ) : null}
-            {prepared && prepared.height > 12_000 ? (
-              <p className="text-xs leading-5 text-amber-700">{t("editor.imageShare.longImageWarning")}</p>
-            ) : null}
           </div>
         </div>
 
-        <DialogFooter className="border-t border-slate-200 px-5 py-3.5">
+        {copyState === "failed" ? (
+          <p className="border-t border-rose-100 bg-rose-50 px-5 py-2 text-xs text-rose-700" role="alert">
+            {t("editor.imageShare.copyFailed")}
+          </p>
+        ) : null}
+        <DialogFooter className="shrink-0 border-t border-slate-200 px-5 py-3">
           <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
             {t("common.cancel")}
           </Button>
           <Button
             variant="outline"
             size="sm"
-            disabled={!prepared}
+            disabled={!prepared || copyState === "copying"}
             onClick={() => void handleCopyImage()}
           >
-            {copied ? (
+            {copyState === "copied" ? (
               <>
                 <Check className="h-4 w-4 text-emerald-600" />
                 <span className="text-emerald-700">{t("editor.imageShare.copied")}</span>
@@ -430,4 +569,3 @@ export const ShareNoteImageDialog = ({
     </Dialog>
   );
 };
-
